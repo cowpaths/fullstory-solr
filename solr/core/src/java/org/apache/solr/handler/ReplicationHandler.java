@@ -1627,7 +1627,12 @@ public class ReplicationHandler extends RequestHandlerBase
         // if offset is mentioned move the pointer to that point
         if (offset != -1) in.seek(offset);
 
-        long filelen = dir.fileLength(fileName);
+        // Take the length from the input we are actually reading, not from dir.fileLength().
+        // For a GCS-backed file the raw view serves the small local offset file, while
+        // fileLength() consults a size cache; if the two disagree the read below runs past EOF
+        // and the resulting IOException is swallowed in the catch clause, silently truncating
+        // the response.
+        long filelen = in.length();
         long maxBytesBeforePause = 0;
 
         while (true) {

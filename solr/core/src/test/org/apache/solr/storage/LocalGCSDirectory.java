@@ -24,6 +24,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Semaphore;
 
@@ -51,6 +52,20 @@ public class LocalGCSDirectory extends GCSDirectory {
       boolean useAsyncIO,
       DirectBufferPool bufferPool)
       throws IOException {
+    this(localPath, bucket, storage, cache, ioExec, useAsyncIO, bufferPool, null, null);
+  }
+
+  LocalGCSDirectory(
+      Path localPath,
+      String bucket,
+      Storage storage,
+      BlockCache cache,
+      ExecutorService ioExec,
+      boolean useAsyncIO,
+      DirectBufferPool bufferPool,
+      GCSDirectory.BlobLifecycleCoordinator blobCoordinator,
+      BlockingQueue<Runnable> registerQueue)
+      throws IOException {
     super(
         localPath,
         bucket,
@@ -60,8 +75,8 @@ public class LocalGCSDirectory extends GCSDirectory {
         ioExec,
         useAsyncIO,
         bufferPool,
-        null,
-        null);
+        blobCoordinator,
+        registerQueue);
   }
 
   @Override

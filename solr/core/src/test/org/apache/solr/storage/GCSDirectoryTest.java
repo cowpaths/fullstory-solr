@@ -18,19 +18,26 @@ package org.apache.solr.storage;
 
 import static org.apache.solr.storage.CompressingDirectory.COMPRESSION_BLOCK_SIZE;
 
+import com.google.cloud.storage.BlobId;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.lucene.codecs.CodecUtil;
+import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
@@ -49,6 +56,9 @@ public class GCSDirectoryTest extends SolrTestCaseJ4 {
   private ExecutorService ioExec;
   private DirectBufferPool bufferPool;
   private GCSDirectory dir;
+  private Path indexPath;
+  /** True when {@link #storage} is the in-memory mock rather than a real bucket. */
+  private boolean localMockStorage;
 
   @Override
   public void setUp() throws Exception {
@@ -59,12 +69,15 @@ public class GCSDirectoryTest extends SolrTestCaseJ4 {
       GCSDirectoryFactory factory;
       if (GCSDirectoryFactory.class.isAssignableFrom(clazz)) {
         factory = (GCSDirectoryFactory) clazz.getDeclaredConstructor().newInstance();
+        localMockStorage = factory instanceof LocalGCSDirectoryFactory;
       } else {
         factory = new LocalGCSDirectoryFactory();
+        localMockStorage = true;
       }
       storage = factory.initStorage(new ModifiableSolrParams());
     } else {
       storage = new LocalGCSDirectoryFactory().initStorage(new ModifiableSolrParams());
+      localMockStorage = true;
     }
     Path tmpDir = createTempDir();
     // Cache sized to hold a handful of blocks; intentionally smaller than the largest test files
@@ -72,18 +85,68 @@ public class GCSDirectoryTest extends SolrTestCaseJ4 {
     cache = new BlockCache(8L * COMPRESSION_BLOCK_SIZE, tmpDir.resolve("cache.tmp"));
     ioExec = ExecutorUtil.newMDCAwareCachedThreadPool("test-gcs-io");
     bufferPool = new DirectBufferPool(GCSDirectoryFactory.GCS_WRITE_BUFFER_SIZE, 4096, 1);
-    dir =
-        new GCSDirectory(
-            tmpDir.resolve("index"),
-            BUCKET,
-            storage,
-            cache,
-            new java.util.concurrent.Semaphore(Integer.MAX_VALUE),
-            ioExec,
-            false,
-            bufferPool,
-            null,
-            null);
+    indexPath = tmpDir.resolve("index");
+    dir = newDirectory(indexPath, cache, false);
+  }
+
+  /**
+   * Builds a directory of the right flavour for the configured storage: {@link LocalGCSDirectory}
+   * against the in-memory mock, whose {@code FakeStorageRpc} cannot parse the locale-formatted
+   * {@code Content-Range} headers the resumable-upload path emits, and a plain {@link GCSDirectory}
+   * when pointed at a real bucket. Only tests that write a GCS-backed ({@code .cfs}) file open a
+   * write channel at all, but those are the ones that matter here.
+   */
+  private GCSDirectory newDirectory(Path localPath, BlockCache blockCache, boolean useAsyncIO)
+      throws IOException {
+    return newDirectory(localPath, blockCache, useAsyncIO, null, null);
+  }
+
+  private GCSDirectory newDirectory(
+      Path localPath,
+      BlockCache blockCache,
+      boolean useAsyncIO,
+      GCSDirectory.BlobLifecycleCoordinator blobCoordinator,
+      BlockingQueue<Runnable> registerQueue)
+      throws IOException {
+    if (localMockStorage) {
+      return new LocalGCSDirectory(
+          localPath,
+          BUCKET,
+          storage,
+          blockCache,
+          ioExec,
+          useAsyncIO,
+          bufferPool,
+          blobCoordinator,
+          registerQueue);
+    }
+    return new GCSDirectory(
+        localPath,
+        BUCKET,
+        storage,
+        blockCache,
+        new java.util.concurrent.Semaphore(Integer.MAX_VALUE),
+        ioExec,
+        useAsyncIO,
+        bufferPool,
+        blobCoordinator,
+        registerQueue);
+  }
+
+  /**
+   * Records registrations in memory and never deletes. A coordinator has to be present for {@link
+   * GCSDirectory#sync} to move a written blob from {@code pendingWrites} into {@code batched},
+   * which is what {@code ensureCanRead} consults before serving a GCS-backed file.
+   */
+  private static final class RecordingBlobLifecycleCoordinator
+      implements GCSDirectory.BlobLifecycleCoordinator {
+    @Override
+    public void registerBatch(UUID segUUID, Collection<UUID> blobUUIDs) {}
+
+    @Override
+    public Collection<BlobId> release(UUID segUUID, String bucket) {
+      return List.of();
+    }
   }
 
   @Override
@@ -119,13 +182,18 @@ public class GCSDirectoryTest extends SolrTestCaseJ4 {
       buf,
       buf + 1,
     };
-    for (int size : sizes) {
-      byte[] data = randomBytes(size);
-      String name = "_b" + size + ".dat";
-      writeFile(name, data);
-      assertArrayEquals("data mismatch at size=" + size, data, readFile(name, size));
-      assertEquals("fileLength mismatch at size=" + size, size, dir.fileLength(name));
-      dir.deleteFile(name);
+    // ".dat" is local-only; ".cfs" is GCS-backed (see GCSDirectory.isGcsBacked), so both
+    // suffixes are swept to give the GCS write path the same boundary coverage as the local one.
+    for (String suffix : new String[] {".dat", ".cfs"}) {
+      for (int size : sizes) {
+        byte[] data = randomBytes(size);
+        String name = "_b" + size + suffix;
+        writeFile(name, data);
+        assertArrayEquals("data mismatch at size=" + size + suffix, data, readFile(name, size));
+        assertEquals(
+            "fileLength mismatch at size=" + size + suffix, size, dir.fileLength(name));
+        dir.deleteFile(name);
+      }
     }
   }
 
@@ -141,6 +209,83 @@ public class GCSDirectoryTest extends SolrTestCaseJ4 {
     writeFile("_rand.dat", data);
     assertArrayEquals(data, readFile("_rand.dat", size));
     assertEquals(size, dir.fileLength("_rand.dat"));
+  }
+
+  /**
+   * A GCS-backed file replicates as its small local offset file, not as its logical content, so the
+   * length the raw view reports must be the size of that local file — the same number {@code
+   * rawDir.openInput(...).length()} yields, and the same number of bytes {@code
+   * ReplicationHandler.DirectoryFileStream.write()} will stream out of it.
+   *
+   * <p>Regression test for the PULL-replica stall: {@code GCSIndexOutput.getBytesWritten()} used to
+   * report the GCS blob's compressed byte count here, which is precisely the bytes that are
+   * <em>not</em> on local disk. The leader then advertised (and tried to send) far more bytes than
+   * the file held, hit EOF, and truncated the response.
+   */
+  public void testRawViewLengthMatchesLocalFile() throws IOException {
+    int size = 3 * COMPRESSION_BLOCK_SIZE + 7;
+    byte[] data = randomBytes(size);
+    String name = "_1.cfs";
+    writeFile(name, data);
+
+    long onDisk = Files.size(indexPath.resolve(name));
+    assertTrue(
+        "expected a GCS-backed offset file much smaller than the logical content, got " + onDisk,
+        onDisk < size);
+
+    Directory rawDir = GCSDirectory.rawDirectoryView(dir);
+    assertEquals("raw fileLength must be the local offset file size", onDisk, rawDir.fileLength(name));
+    try (IndexInput in = rawDir.openInput(name, IOContext.READONCE)) {
+      assertEquals(
+          "raw fileLength must agree with the input it is paired with",
+          in.length(),
+          rawDir.fileLength(name));
+    }
+    // the logical view is unaffected
+    assertEquals(size, dir.fileLength(name));
+  }
+
+  /**
+   * The replication path in miniature: read a GCS-backed file through the source's raw view, write
+   * those exact bytes into a second directory through <em>its</em> raw view — which routes to
+   * {@code GCSIndexOutputDirect}, registering the blob UUID parsed out of the trailer instead of
+   * re-uploading — then read the file back through the destination's logical view.
+   */
+  public void testRawCopyRoundTripBetweenDirectories() throws IOException {
+    int size = 3 * COMPRESSION_BLOCK_SIZE + 7;
+    byte[] data = randomBytes(size);
+    String name = "_2.cfs";
+    writeFile(name, data);
+
+    Path destDir = createTempDir();
+    // A separate block cache, so the destination cannot be served by blocks the writer pre-warmed:
+    // its reads have to come back out of the blob.
+    try (BlockCache destCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, destDir.resolve("cache.tmp"));
+        GCSDirectory dest =
+            newDirectory(
+                destDir.resolve("index"),
+                destCache,
+                false,
+                new RecordingBlobLifecycleCoordinator(),
+                new LinkedBlockingQueue<>())) {
+      byte[] raw;
+      try (IndexInput in =
+          GCSDirectory.rawDirectoryView(dir).openInput(name, IOContext.READONCE)) {
+        raw = new byte[(int) in.length()];
+        in.readBytes(raw, 0, raw.length);
+      }
+      try (IndexOutput out =
+          GCSDirectory.rawDirectoryView(dest).createOutput(name, IOContext.DEFAULT)) {
+        out.writeBytes(raw, 0, raw.length);
+      }
+      // IndexFetcher.DirectoryFile.sync() does this; it is what promotes the blob UUID parsed out
+      // of the received trailer into `batched`, so the file becomes readable.
+      dest.sync(List.of(name));
+
+      assertEquals(size, dest.fileLength(name));
+      assertArrayEquals(data, readFileFrom(dest, name, size));
+    }
   }
 
   public void testListAll() throws IOException {
@@ -209,18 +354,7 @@ public class GCSDirectoryTest extends SolrTestCaseJ4 {
   /** Async write path smoke check. */
   public void testAsyncWriteRoundTrip() throws IOException {
     int size = COMPRESSION_BLOCK_SIZE + random().nextInt(4 * COMPRESSION_BLOCK_SIZE) + 1;
-    GCSDirectory asyncDir =
-        new GCSDirectory(
-            createTempDir().resolve("async-index"),
-            BUCKET,
-            storage,
-            cache,
-            new java.util.concurrent.Semaphore(Integer.MAX_VALUE),
-            ioExec,
-            true,
-            bufferPool,
-            null,
-            null);
+    GCSDirectory asyncDir = newDirectory(createTempDir().resolve("async-index"), cache, true);
     try {
       byte[] data = randomBytes(size);
       try (IndexOutput out = asyncDir.createOutput("_async.dat", IOContext.DEFAULT)) {

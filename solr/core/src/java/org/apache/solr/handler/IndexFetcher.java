@@ -1173,11 +1173,18 @@ public class IndexFetcher {
       deleteFilesInAdvance(indexDir, indexDirPath, totalSpaceRequired, usableSpace);
     }
 
+    // The leader advertises sizes and checksums read off its *raw* directory view (for a
+    // GCS-backed file, the small local offset file rather than the logical index content), and
+    // that is what DirectoryFile writes here. Compare against the same view: on the non-raw view
+    // a GCS-backed .cfs reports its logical uncompressed length, which can never equal the
+    // advertised raw length, so every such file would be re-downloaded on every poll.
+    Directory rawIndexDir = GCSDirectory.rawDirectoryView(indexDir);
+
     for (Map<String, Object> file : filesToDownload) {
       String filename = (String) file.get(NAME);
       long size = (Long) file.get(SIZE);
       CompareResult compareResult =
-          compareFile(indexDir, filename, size, (Long) file.get(CHECKSUM));
+          compareFile(rawIndexDir, filename, size, (Long) file.get(CHECKSUM));
       boolean alwaysDownload = filesToAlwaysDownloadIfNoChecksums(filename, size, compareResult);
       if (log.isDebugEnabled()) {
         log.debug(
@@ -1407,23 +1414,26 @@ public class IndexFetcher {
    * @throws IOException if low level io error
    */
   private boolean isIndexStale(Directory dir) throws IOException {
+    // Compare against the raw view for the same reason as downloadIndexFiles(): the leader's
+    // advertised sizes/checksums describe the raw on-disk files.
+    Directory rawDir = GCSDirectory.rawDirectoryView(dir);
     for (Map<String, Object> file : filesToDownload) {
       String filename = (String) file.get(NAME);
       Long length = (Long) file.get(SIZE);
       Long checksum = (Long) file.get(CHECKSUM);
-      if (slowFileExists(dir, filename)) {
+      if (slowFileExists(rawDir, filename)) {
         if (checksum != null) {
-          if (!(compareFile(dir, filename, length, checksum).equal)) {
+          if (!(compareFile(rawDir, filename, length, checksum).equal)) {
             // file exists and size or checksum is different, therefore we must download it again
             return true;
           }
         } else {
-          if (length != dir.fileLength(filename)) {
+          if (length != rawDir.fileLength(filename)) {
             log.warn(
                 "File {} did not match. expected length is {} and actual length is {}",
                 filename,
                 length,
-                dir.fileLength(filename));
+                rawDir.fileLength(filename));
             return true;
           }
         }

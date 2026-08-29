@@ -109,16 +109,19 @@ public abstract class ReplicationAPIBase extends JerseyResource {
                     solrCore.getSolrConfig().indexConfig.lockType);
         SegmentInfos infos = SegmentInfos.readCommit(dir, commit.getSegmentsFileName());
         // For GCS-backed directories, serve raw offset files rather than decompressed GCS content.
-        // fileLength() and openInput() on rawDir return the on-disk offset file size/bytes,
-        // which must match what DirectoryFileStream.write() actually sends over the wire.
+        // openInput() on rawDir returns the on-disk offset file bytes, which must match what
+        // DirectoryFileStream.write() actually sends over the wire. The advertised size is taken
+        // from that same IndexInput rather than from rawDir.fileLength(), so the two cannot
+        // disagree: fileLength() consults a size cache whose entries are populated by a different
+        // code path (and by a different Directory instance than the one the file stream uses).
         Directory rawDir = GCSDirectory.rawDirectoryView(dir);
         for (SegmentCommitInfo commitInfo : infos) {
           for (String file : commitInfo.files()) {
             CoreReplicationAPI.FileMetaData metaData = new CoreReplicationAPI.FileMetaData();
             metaData.name = file;
-            metaData.size = rawDir.fileLength(file);
 
             try (final IndexInput in = rawDir.openInput(file, IOContext.READONCE)) {
+              metaData.size = in.length();
               try {
                 long checksum = CodecUtil.retrieveChecksum(in);
                 metaData.checksum = checksum;
@@ -134,10 +137,10 @@ public abstract class ReplicationAPIBase extends JerseyResource {
         // add the segments_N file
         CoreReplicationAPI.FileMetaData fileMetaData = new CoreReplicationAPI.FileMetaData();
         fileMetaData.name = infos.getSegmentsFileName();
-        fileMetaData.size = rawDir.fileLength(infos.getSegmentsFileName());
-        if (infos.getId() != null) {
-          try (final IndexInput in =
-              rawDir.openInput(infos.getSegmentsFileName(), IOContext.READONCE)) {
+        try (final IndexInput in =
+            rawDir.openInput(infos.getSegmentsFileName(), IOContext.READONCE)) {
+          fileMetaData.size = in.length();
+          if (infos.getId() != null) {
             try {
               fileMetaData.checksum = CodecUtil.retrieveChecksum(in);
             } catch (Exception e) {

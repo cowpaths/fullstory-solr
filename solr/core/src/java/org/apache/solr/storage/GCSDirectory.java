@@ -1049,10 +1049,10 @@ public class GCSDirectory extends SizeAwareDirectory {
      */
     private void parseTrailer() {
       if (trailerBytesBuffered < OFFSET_FILE_HEADER_SIZE) return; // too short
-      // Check last 8 bytes for GCS_BACKED_MAGIC.
-      ByteBuffer last8 =
-          ByteBuffer.wrap(trailerBuf, trailerBytesBuffered - 8, 8).order(ByteOrder.LITTLE_ENDIAN);
-      if (last8.getLong(0) != GCS_BACKED_MAGIC) {
+      // Check last 8 bytes for GCS_BACKED_MAGIC. Note absolute getLong() indexes from the start of
+      // the backing array, not from the wrap() offset, so the index has to be the absolute one.
+      ByteBuffer trailer = ByteBuffer.wrap(trailerBuf).order(ByteOrder.LITTLE_ENDIAN);
+      if (trailer.getLong(trailerBytesBuffered - 8) != GCS_BACKED_MAGIC) {
         return; // plain local file; no GCS blob to register
       }
       // Parse 52-byte trailer (bytes [0..51]; magic is at [52..59]):
@@ -1134,6 +1134,10 @@ public class GCSDirectory extends SizeAwareDirectory {
     private final IndexOutput localOut;
     private long filePos;
     private long gcsObjectSize;
+    // Bytes written to the local offset file, set in close(). This — not gcsObjectSize — is what
+    // getBytesWritten() reports, because the GCS blob bytes are by definition the bytes that are
+    // *not* on local disk. See getBytesWritten().
+    private long localBytesWritten;
     private final CRC32 crc = new CRC32();
     private boolean isOpen;
     // Uncompressed bytes of the last (partial) block, captured in flush().
@@ -1241,9 +1245,16 @@ public class GCSDirectory extends SizeAwareDirectory {
       }
     }
 
+    /**
+     * Bytes on local disk, i.e. the size of the local offset file ({@code [tail bytes][block
+     * deltas][60-byte trailer]}), which is what {@link SizeAwareDirectory}'s {@code onDiskSize}
+     * accounting and {@link #rawDirectoryView()} both mean by "length". Deliberately <em>not</em>
+     * {@code gcsObjectSize}: those bytes live in the GCS blob and are precisely the bytes absent
+     * from local storage. Zero until {@link #close()} has written the offset file.
+     */
     @Override
     public long getBytesWritten() {
-      return gcsObjectSize;
+      return localBytesWritten;
     }
 
     @Override
@@ -1318,6 +1329,7 @@ public class GCSDirectory extends SizeAwareDirectory {
                       tailLen > 0 ? 1 : 0));
             }
           }
+          localBytesWritten = localOut.getFilePointer();
         }
       }
     }
