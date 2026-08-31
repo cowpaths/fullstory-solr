@@ -321,10 +321,30 @@ public class GCSDirectory extends SizeAwareDirectory {
    */
   private final BlockingQueue<Runnable> registerQueue;
 
+  /**
+   * A blob recorded against a segment file that has been written but not yet promoted into {@link
+   * #batched} by {@code sync()}.
+   *
+   * <p>{@code shared} distinguishes a blob <em>this</em> directory uploaded (nothing outside this
+   * node can know of it yet, so it may be deleted outright) from one <em>received</em> from another
+   * node — a replication download or a raw copy from another GCS-backed directory. A received blob
+   * is owned by whoever uploaded it and is very likely still referenced by that node's committed
+   * index, so it may only ever be removed through the {@link BlobLifecycleCoordinator}.
+   */
+  private static final class PendingFile {
+    private final UUID blobUUID;
+    private final boolean shared;
+
+    private PendingFile(UUID blobUUID, boolean shared) {
+      this.blobUUID = blobUUID;
+      this.shared = shared;
+    }
+  }
+
   private static final class SegmentStruct {
     private final UUID segUUID;
     private final String segName;
-    private final AtomicReference<ConcurrentHashMap<String, UUID>> pendingFiles =
+    private final AtomicReference<ConcurrentHashMap<String, PendingFile>> pendingFiles =
         new AtomicReference<>();
 
     private SegmentStruct(UUID segUUID, String segName) {
@@ -332,18 +352,18 @@ public class GCSDirectory extends SizeAwareDirectory {
       this.segName = segName;
     }
 
-    private void registerFileUUID(String name, UUID uuid) throws IOException {
+    private void registerFileUUID(String name, UUID uuid, boolean shared) throws IOException {
       // TODO: check no race condition here?
-      ConcurrentHashMap<String, UUID> pendingFiles = this.pendingFiles.get();
+      ConcurrentHashMap<String, PendingFile> pendingFiles = this.pendingFiles.get();
       if (pendingFiles == null) {
         pendingFiles = new ConcurrentHashMap<>();
-        ConcurrentHashMap<String, UUID> extant =
+        ConcurrentHashMap<String, PendingFile> extant =
             this.pendingFiles.compareAndExchange(null, pendingFiles);
         if (extant != null) {
           pendingFiles = extant;
         }
       }
-      if (pendingFiles.put(name, uuid) != null) {
+      if (pendingFiles.put(name, new PendingFile(uuid, shared)) != null) {
         throw new IOException("double-added UUID " + uuid);
       }
     }
@@ -537,6 +557,17 @@ public class GCSDirectory extends SizeAwareDirectory {
     }
   }
 
+  /**
+   * Records a GCS-backed file that appeared in this directory by means other than {@code
+   * createOutput} — i.e. {@link org.apache.solr.core.DirectoryFactory#move}, which is how {@code
+   * IndexFetcher} installs a fetched segment into the live index directory.
+   *
+   * <p>Such a file is indistinguishable from one found on disk when the directory was opened, so it
+   * is treated the same way: promoted straight into {@code batched} and registered with the
+   * coordinator. Registering here rather than waiting for a {@code sync()} matters because nothing
+   * sync's the live index directory after a move — leaving this directory reading a blob it holds
+   * no reference on, free to be deleted out from under it by whichever node releases last.
+   */
   public void discover(String file) throws IOException {
     if (!isGcsBacked(file)) {
       return;
@@ -555,7 +586,54 @@ public class GCSDirectory extends SizeAwareDirectory {
           pendingWrites.computeIfAbsent(
               segUUID.toString(), (k) -> new SegmentStruct(segUUID, segName));
     }
-    segStruct.registerFileUUID(file, blobUUID);
+    segStruct.registerFileUUID(file, blobUUID, true);
+    if (blobCoordinator == null) {
+      return;
+    }
+    promoteToBatched(segStruct, file, blobUUID);
+    enqueueRegisterBatch(segUUID, List.of(blobUUID));
+  }
+
+  /**
+   * Moves a single {@code pendingFiles} entry into {@code batched}, the state that says "this
+   * directory holds a registered reference to this blob".
+   */
+  private void promoteToBatched(SegmentStruct segStruct, String file, UUID blobUUID) {
+    batched
+        .computeIfAbsent(segStruct.segUUID, (k) -> new BatchValue(segStruct.segName))
+        .blobUUIDs
+        .put(blobUUID, file);
+    ConcurrentHashMap<String, PendingFile> pending = segStruct.pendingFiles.get();
+    if (pending != null) {
+      pending.remove(file);
+    }
+  }
+
+  /**
+   * Hands a {@link BlobLifecycleCoordinator#registerBatch} call to the node-level drain thread, so
+   * callers are not blocked on a remote write (and, in {@code sync()}'s case, do not hold the
+   * {@code SolrIndexWriter} monitor across one).
+   */
+  private void enqueueRegisterBatch(UUID segUUID, List<UUID> blobs) throws IOException {
+    try {
+      registerQueue.put(
+          () -> {
+            try {
+              blobCoordinator.registerBatch(segUUID, blobs);
+            } catch (IOException e) {
+              if (log.isErrorEnabled()) {
+                log.error(
+                    "async registerBatch failed for segUUID {}; {} blobs may be orphaned",
+                    segUUID,
+                    blobs.size(),
+                    e);
+              }
+            }
+          });
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IOException("interrupted while enqueuing registerBatch for " + segUUID, e);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -595,41 +673,53 @@ public class GCSDirectory extends SizeAwareDirectory {
   }
 
   private void maybeGcsDelete(String name, UUID blobUUID, String segName, UUID segUUID) {
-    // Build a Runnable for the GCS deletion that needs to be deferred if readers are open.
-    // In-memory bookkeeping (batched, pendingWrites) runs immediately regardless.
+    // Drop any not-yet-sync'd record of this file, and learn whether the blob was uploaded by this
+    // directory or received from another node. In-memory bookkeeping (batched, pendingWrites) runs
+    // immediately; the GCS deletion itself may have to be deferred if readers are open.
+    boolean shared = false;
+    SegmentStruct struct;
+    if (name != null
+        && (struct = pendingWrites.get(segName)) != null
+        && struct.segUUID.equals(segUUID)) {
+      ConcurrentHashMap<String, PendingFile> pending = struct.pendingFiles.get();
+      PendingFile extant;
+      if (pending != null && (extant = pending.remove(name)) != null) {
+        if (!blobUUID.equals(extant.blobUUID)) {
+          log.warn("found unexpected blobUUID: {} != {}", extant.blobUUID, blobUUID);
+        } else {
+          shared = extant.shared;
+          if (!shared && blobCoordinator != null) {
+            // Uploaded by this directory and never sync'd, so no other node can hold a reference:
+            // delete the blob immediately. Safe to do so — never-sync'd blobs have no open readers.
+            deleteBlob(blobUUID);
+            // If this segment was never batched and all pending files are now gone,
+            // clean up the SegmentStruct so it doesn't linger in pendingWrites.
+            // NOTE: a new segUUID will be assigned if we see this seg prefix again,
+            // but that's fine because we're essentially "starting from scratch".
+            if (pending.isEmpty() && !batched.containsKey(segUUID)) {
+              // TODO (immediately): there's a race condition here.
+              pendingWrites.remove(segName, struct);
+            }
+          }
+        }
+      }
+    }
+
     final Runnable gcsDelete;
-    if (blobCoordinator == null) {
-      // No coordinator: delete this blob directly, but defer if readers are open.
+    if (blobCoordinator != null) {
+      // Refcounted: the blob only goes away once the coordinator says the last reference is out.
+      gcsDelete = () -> deleteFully(blobUUID, segName, segUUID);
+    } else if (shared) {
+      // No coordinator, so no way to know whether the node that uploaded this blob still needs it.
+      // Dropping the local offset file is all that can safely be done; the blob is left behind.
+      gcsDelete = () -> removeCachedMappings(blobUUID);
+    } else {
+      // No coordinator, blob uploaded here: delete it directly.
       gcsDelete =
           () -> {
             removeCachedMappings(blobUUID);
             deleteBlob(blobUUID);
           };
-    } else {
-      // Remove from pendingFiles if present (file was written but not yet sync'd).
-      // Safe to delete immediately — never-sync'd blobs should not have open readers.
-      SegmentStruct struct;
-      if (name != null
-          && (struct = pendingWrites.get(segName)) != null
-          && struct.segUUID.equals(segUUID)) {
-        ConcurrentHashMap<String, UUID> pending = struct.pendingFiles.get();
-        UUID extantBlobUUID = null;
-        if (pending != null && blobUUID.equals(extantBlobUUID = pending.remove(name))) {
-          // not yet sync'd, delete the blob immediately
-          deleteBlob(blobUUID);
-          // If this segment was never batched and all pending files are now gone,
-          // clean up the SegmentStruct so it doesn't linger in pendingWrites.
-          // NOTE: a new segUUID will be assigned if we see this seg prefix again,
-          // but that's fine because we're essentially "starting from scratch".
-          if (pending.isEmpty() && !batched.containsKey(segUUID)) {
-            // TODO (immediately): there's a race condition here.
-            pendingWrites.remove(segName, struct);
-          }
-        } else if (extantBlobUUID != null) {
-          log.warn("found unexpected blobUUID: {} != {}", extantBlobUUID, blobUUID);
-        }
-      }
-      gcsDelete = () -> deleteFully(blobUUID, segName, segUUID);
     }
     runOrDeferFullDelete(gcsDelete, blobUUID, segUUID);
   }
@@ -699,7 +789,7 @@ public class GCSDirectory extends SizeAwareDirectory {
             if (v == null || !v.segUUID.equals(segUUID)) {
               return v;
             }
-            ConcurrentHashMap<String, UUID> extant = v.pendingFiles.get();
+            ConcurrentHashMap<String, PendingFile> extant = v.pendingFiles.get();
             if (extant == null || extant.isEmpty()) {
               return null;
             } else {
@@ -801,7 +891,7 @@ public class GCSDirectory extends SizeAwareDirectory {
     } finally {
       if (blobCoordinator != null) {
         for (SegmentStruct s : pendingWrites.values()) {
-          ConcurrentHashMap<String, UUID> addToManifest = s.pendingFiles.getAndSet(null);
+          ConcurrentHashMap<String, PendingFile> addToManifest = s.pendingFiles.getAndSet(null);
           if (addToManifest == null) continue;
           // NOTE: we cannot do `addToManifest.keySet().retainAll(names)`, because at the point
           // we have acquired `addToManifest`, we hold the only record of these blobs' existence
@@ -810,30 +900,12 @@ public class GCSDirectory extends SizeAwareDirectory {
           if (!addToManifest.isEmpty()) {
             Map<UUID, String> blobUUIDs =
                 batched.computeIfAbsent(s.segUUID, (k) -> new BatchValue(s.segName)).blobUUIDs;
-            for (Map.Entry<String, UUID> e : addToManifest.entrySet()) {
-              blobUUIDs.put(e.getValue(), e.getKey());
+            List<UUID> blobs = new ArrayList<>(addToManifest.size());
+            for (Map.Entry<String, PendingFile> e : addToManifest.entrySet()) {
+              blobUUIDs.put(e.getValue().blobUUID, e.getKey());
+              blobs.add(e.getValue().blobUUID);
             }
-            UUID segUUID = s.segUUID;
-            List<UUID> blobs = List.copyOf(addToManifest.values());
-            try {
-              registerQueue.put(
-                  () -> {
-                    try {
-                      blobCoordinator.registerBatch(segUUID, blobs);
-                    } catch (IOException e) {
-                      if (log.isErrorEnabled()) {
-                        log.error(
-                            "async registerBatch failed for segUUID {}; {} blobs may be orphaned",
-                            segUUID,
-                            blobs.size(),
-                            e);
-                      }
-                    }
-                  });
-            } catch (InterruptedException e) {
-              Thread.currentThread().interrupt();
-              throw new IOException("interrupted while enqueuing registerBatch for " + segUUID, e);
-            }
+            enqueueRegisterBatch(s.segUUID, List.copyOf(blobs));
           }
         }
       }
@@ -919,16 +991,47 @@ public class GCSDirectory extends SizeAwareDirectory {
   protected final void ensureCanRead(Path path, UUID blobUUID, UUID segUUID)
       throws NoSuchFileException {
     BlocksStruct v = pendingNodes.get(blobUUID);
-    if (v == null) {
-      BatchValue batch = batched.get(segUUID);
-      if (batch != null && batch.blobUUIDs.containsKey(blobUUID)) {
-        return;
+    if (v != null) {
+      if (v.pendingDeletion == null) {
+        return; // open reader, or a warm cache entry
       }
-    } else if (v.pendingDeletion == null) {
+      throw new NoSuchFileException(
+          "file \"" + path + "\" is pending delete and cannot be opened for read");
+    }
+    BatchValue batch = batched.get(segUUID);
+    if (batch != null && batch.blobUUIDs.containsKey(blobUUID)) {
+      return; // sync'd
+    }
+    // Third legitimate state: written — or received over the replication path — and recorded in
+    // pendingWrites, but not yet promoted into `batched` by sync(). IndexFetcher opens an
+    // IndexWriter over the directory it has just fetched into without sync'ing that directory, and
+    // reads the .cfs back through it.
+    if (isPendingWrite(path.getFileName().toString(), blobUUID, segUUID)) {
       return;
     }
     throw new NoSuchFileException(
-        "file \"" + path + "\" is pending delete and cannot be opened for read");
+        "file \""
+            + path
+            + "\" refers to unknown GCS blob "
+            + blobUUID
+            + " and cannot be opened for read");
+  }
+
+  /** Whether {@code name} is recorded in {@code pendingWrites} as backed by {@code blobUUID}. */
+  private boolean isPendingWrite(String name, UUID blobUUID, UUID segUUID) {
+    SegmentStruct struct = pendingWrites.get(IndexFileNames.parseSegmentName(name));
+    if (struct == null || !struct.segUUID.equals(segUUID)) {
+      // `initSegStruct` falls back to keying by segUUID when one segment name spans two segUUIDs.
+      struct = pendingWrites.get(segUUID.toString());
+    }
+    if (struct == null || !struct.segUUID.equals(segUUID)) {
+      return false;
+    }
+    ConcurrentHashMap<String, PendingFile> pending = struct.pendingFiles.get();
+    PendingFile pendingFile;
+    return pending != null
+        && (pendingFile = pending.get(name)) != null
+        && blobUUID.equals(pendingFile.blobUUID);
   }
 
   // ---------------------------------------------------------------------------
@@ -1076,7 +1179,8 @@ public class GCSDirectory extends SizeAwareDirectory {
         // segStruct/uuid are null for local-only files and for files too short to contain a
         // trailer.
         if (segStruct != null) {
-          segStruct.registerFileUUID(getName(), uuid);
+          // Received bytes: the blob was uploaded by whoever sent them, not by this directory.
+          segStruct.registerFileUUID(getName(), uuid, true);
         }
       }
     }
@@ -1306,7 +1410,7 @@ public class GCSDirectory extends SizeAwareDirectory {
             localOut.writeLong(gcsObjectSize); // compressed bytes in GCS (full blocks only)
             localOut.writeLong(GCS_BACKED_MAGIC);
             // GCS write and local file are both committed; register for sync/batched accounting.
-            registerUUID.registerFileUUID(getName(), uuid);
+            registerUUID.registerFileUUID(getName(), uuid, false);
             // Publish pre-warmed cache nodes so readers get cache hits instead of GCS fetches.
             if (filePos > 0) {
               int blockCount = (int) (((filePos - 1) >> COMPRESSION_BLOCK_SHIFT) + 1);
@@ -2207,11 +2311,11 @@ public class GCSDirectory extends SizeAwareDirectory {
     // FIRST: pendingWrites require filename, if available, so do these first
     for (SegmentStruct seg : pendingWrites.values()) {
       UUID segUUID = seg.segUUID;
-      Map<String, UUID> active = seg.pendingFiles.get();
+      Map<String, PendingFile> active = seg.pendingFiles.get();
       if (active != null) {
-        for (Map.Entry<String, UUID> e : active.entrySet()) {
+        for (Map.Entry<String, PendingFile> e : active.entrySet()) {
           toRemove.computeIfAbsent(
-              e.getValue(),
+              e.getValue().blobUUID,
               (blobUUID) ->
                   () -> {
                     maybeGcsDelete(e.getKey(), blobUUID, seg.segName, segUUID);

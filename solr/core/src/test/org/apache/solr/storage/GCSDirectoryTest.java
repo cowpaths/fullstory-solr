@@ -22,12 +22,18 @@ import com.google.cloud.storage.BlobId;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -57,6 +63,7 @@ public class GCSDirectoryTest extends SolrTestCaseJ4 {
   private DirectBufferPool bufferPool;
   private GCSDirectory dir;
   private Path indexPath;
+
   /** True when {@link #storage} is the in-memory mock rather than a real bucket. */
   private boolean localMockStorage;
 
@@ -190,8 +197,7 @@ public class GCSDirectoryTest extends SolrTestCaseJ4 {
         String name = "_b" + size + suffix;
         writeFile(name, data);
         assertArrayEquals("data mismatch at size=" + size + suffix, data, readFile(name, size));
-        assertEquals(
-            "fileLength mismatch at size=" + size + suffix, size, dir.fileLength(name));
+        assertEquals("fileLength mismatch at size=" + size + suffix, size, dir.fileLength(name));
         dir.deleteFile(name);
       }
     }
@@ -234,7 +240,8 @@ public class GCSDirectoryTest extends SolrTestCaseJ4 {
         onDisk < size);
 
     Directory rawDir = GCSDirectory.rawDirectoryView(dir);
-    assertEquals("raw fileLength must be the local offset file size", onDisk, rawDir.fileLength(name));
+    assertEquals(
+        "raw fileLength must be the local offset file size", onDisk, rawDir.fileLength(name));
     try (IndexInput in = rawDir.openInput(name, IOContext.READONCE)) {
       assertEquals(
           "raw fileLength must agree with the input it is paired with",
@@ -270,8 +277,7 @@ public class GCSDirectoryTest extends SolrTestCaseJ4 {
                 new RecordingBlobLifecycleCoordinator(),
                 new LinkedBlockingQueue<>())) {
       byte[] raw;
-      try (IndexInput in =
-          GCSDirectory.rawDirectoryView(dir).openInput(name, IOContext.READONCE)) {
+      try (IndexInput in = GCSDirectory.rawDirectoryView(dir).openInput(name, IOContext.READONCE)) {
         raw = new byte[(int) in.length()];
         in.readBytes(raw, 0, raw.length);
       }
@@ -621,8 +627,300 @@ public class GCSDirectoryTest extends SolrTestCaseJ4 {
   }
 
   // ---------------------------------------------------------------------------
+  // Blob lifecycle across directories (TLOG leader -> PULL follower replication)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * In-memory stand-in for the shared blob-lifecycle store, with the same contract as {@link
+   * ZkBlobLifecycleCoordinator}: a set of holder refIds and a blob manifest per segment UUID, and
+   * the blobs are only handed back for deletion when the last holder releases.
+   */
+  private static final class TestBlobStore {
+    private final Map<UUID, Set<UUID>> refs = new HashMap<>();
+    private final Map<UUID, Set<UUID>> manifests = new HashMap<>();
+    private final AtomicInteger registerCalls = new AtomicInteger();
+    private final AtomicInteger releaseCalls = new AtomicInteger();
+
+    /** A coordinator for one directory; each gets its own refId, as each replica does. */
+    private GCSDirectory.BlobLifecycleCoordinator coordinator() {
+      UUID refId = UUID.randomUUID();
+      return new GCSDirectory.BlobLifecycleCoordinator() {
+        @Override
+        public void registerBatch(UUID segUUID, Collection<UUID> blobUUIDs) {
+          synchronized (TestBlobStore.this) {
+            registerCalls.incrementAndGet();
+            manifests.computeIfAbsent(segUUID, (k) -> new HashSet<>()).addAll(blobUUIDs);
+            refs.computeIfAbsent(segUUID, (k) -> new HashSet<>()).add(refId);
+          }
+        }
+
+        @Override
+        public Collection<BlobId> release(UUID segUUID, String bucket) {
+          synchronized (TestBlobStore.this) {
+            releaseCalls.incrementAndGet();
+            Set<UUID> holders = refs.get(segUUID);
+            if (holders == null || !holders.remove(refId) || !holders.isEmpty()) {
+              return List.of();
+            }
+            refs.remove(segUUID);
+            Set<UUID> manifest = manifests.remove(segUUID);
+            if (manifest == null) {
+              return List.of();
+            }
+            List<BlobId> ids = new ArrayList<>(manifest.size());
+            for (UUID blobUUID : manifest) {
+              ids.add(BlobId.of(bucket, blobUUID.toString()));
+            }
+            return ids;
+          }
+        }
+      };
+    }
+
+    private synchronized int refCount(UUID segUUID) {
+      Set<UUID> holders = refs.get(segUUID);
+      return holders == null ? 0 : holders.size();
+    }
+  }
+
+  /**
+   * Reproduces Bug B: {@code IndexFetcher} installs a fetched segment into the live index directory
+   * with {@code DirectoryFactory.move()}, which routes to {@link GCSDirectory#discover}, and then
+   * opens an {@code IndexWriter} over that directory — which reads the {@code .cfs} back. Nothing
+   * sync's the live index directory in between, so the read has to work without one.
+   */
+  public void testMovedInFileIsReadableWithoutSync() throws IOException {
+    int size = 3 * COMPRESSION_BLOCK_SIZE + 7;
+    byte[] data = randomBytes(size);
+    String name = "_2.cfs";
+    writeFile(name, data);
+    dir.sync(List.of(name));
+
+    TestBlobStore store = new TestBlobStore();
+    Path destRoot = createTempDir();
+    BlockingQueue<Runnable> queue = new LinkedBlockingQueue<>();
+    try (BlockCache destCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, destRoot.resolve("cache.tmp"));
+        GCSDirectory dest =
+            newDirectory(destRoot.resolve("index"), destCache, false, store.coordinator(), queue)) {
+      moveIn(indexPath, dest, destRoot.resolve("index"), name);
+      drain(queue);
+
+      assertEquals(size, dest.fileLength(name));
+      assertArrayEquals(data, readFileFrom(dest, name, size));
+    }
+  }
+
+  /**
+   * Same for the download path: {@code IndexFetcher.DirectoryFile} writes received bytes through
+   * the raw view, and a read can reach the file before {@code sync()} does.
+   */
+  public void testDownloadedFileIsReadableBeforeSync() throws IOException {
+    int size = 3 * COMPRESSION_BLOCK_SIZE + 7;
+    byte[] data = randomBytes(size);
+    String name = "_2.cfs";
+    writeFile(name, data);
+    dir.sync(List.of(name));
+
+    TestBlobStore store = new TestBlobStore();
+    Path destRoot = createTempDir();
+    BlockingQueue<Runnable> queue = new LinkedBlockingQueue<>();
+    try (BlockCache destCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, destRoot.resolve("cache.tmp"));
+        GCSDirectory dest =
+            newDirectory(destRoot.resolve("index"), destCache, false, store.coordinator(), queue)) {
+      copyRaw(dir, dest, name);
+      // deliberately no dest.sync(name)
+      assertEquals(size, dest.fileLength(name));
+      assertArrayEquals(data, readFileFrom(dest, name, size));
+    }
+  }
+
+  /**
+   * Reproduces Bug A on the aborted-fetch path: a download that is deleted before it is sync'd
+   * (what {@code IndexFetcher.FileFetcher.cleanup()} does on failure) must not take the sender's
+   * blob with it — the offset file names a blob the sender uploaded and still reads from.
+   */
+  public void testDeletingUnsyncedDownloadKeepsSharedBlob() throws IOException {
+    int size = 3 * COMPRESSION_BLOCK_SIZE + 7;
+    byte[] data = randomBytes(size);
+    String name = "_2.cfs";
+    writeFile(name, data);
+    dir.sync(List.of(name));
+    UUID blobUUID = blobUUIDOf(indexPath.resolve(name));
+
+    TestBlobStore store = new TestBlobStore();
+    Path destRoot = createTempDir();
+    BlockingQueue<Runnable> queue = new LinkedBlockingQueue<>();
+    try (BlockCache destCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, destRoot.resolve("cache.tmp"));
+        GCSDirectory dest =
+            newDirectory(destRoot.resolve("index"), destCache, false, store.coordinator(), queue)) {
+      copyRaw(dir, dest, name);
+      dest.deleteFile(name);
+      drain(queue);
+    }
+
+    assertNotNull(
+        "receiver deleted a blob it did not upload",
+        storage.get(BlobId.of(BUCKET, blobUUID.toString())));
+    // and the sender can still serve the file from a cold cache, i.e. out of the blob itself
+    assertArrayEquals(data, readWithColdCache(indexPath, name, size));
+  }
+
+  /**
+   * The full contract across a fetch-then-cleanup cycle: a moved-in file takes a reference, and
+   * dropping it releases that reference rather than deleting the blob. Only when the last holder
+   * releases does the blob actually go away.
+   */
+  public void testMovedInFileIsRefCountedNotDestroyed() throws IOException {
+    int size = 3 * COMPRESSION_BLOCK_SIZE + 7;
+    byte[] data = randomBytes(size);
+    String name = "_2.cfs";
+
+    TestBlobStore store = new TestBlobStore();
+    Path leaderRoot = createTempDir();
+    Path followerRoot = createTempDir();
+    Path leaderIndex = leaderRoot.resolve("index");
+    Path followerIndex = followerRoot.resolve("index");
+    BlockingQueue<Runnable> leaderQueue = new LinkedBlockingQueue<>();
+    BlockingQueue<Runnable> followerQueue = new LinkedBlockingQueue<>();
+    try (BlockCache leaderCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, leaderRoot.resolve("cache.tmp"));
+        BlockCache followerCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, followerRoot.resolve("cache.tmp"));
+        GCSDirectory leader =
+            newDirectory(leaderIndex, leaderCache, false, store.coordinator(), leaderQueue);
+        GCSDirectory follower =
+            newDirectory(followerIndex, followerCache, false, store.coordinator(), followerQueue)) {
+      try (IndexOutput out = leader.createOutput(name, IOContext.DEFAULT)) {
+        out.writeBytes(data, 0, data.length);
+      }
+      leader.sync(List.of(name));
+      drain(leaderQueue);
+
+      UUID blobUUID = blobUUIDOf(leaderIndex.resolve(name));
+      UUID segUUID = segUUIDOf(leaderIndex.resolve(name));
+      assertEquals(1, store.refCount(segUUID));
+
+      moveIn(leaderIndex, follower, followerIndex, name);
+      drain(followerQueue);
+
+      assertEquals("receiver did not take a reference", 2, store.refCount(segUUID));
+      assertArrayEquals(data, readFileFrom(follower, name, size));
+
+      follower.deleteFile(name);
+      drain(followerQueue);
+      assertEquals(1, store.refCount(segUUID));
+      assertNotNull(
+          "receiver deleted a blob the sender still references",
+          storage.get(BlobId.of(BUCKET, blobUUID.toString())));
+      assertArrayEquals(data, readWithColdCache(leaderIndex, name, size));
+
+      // last holder out drops the blob
+      leader.deleteFile(name);
+      drain(leaderQueue);
+      assertEquals(0, store.refCount(segUUID));
+      assertNull(storage.get(BlobId.of(BUCKET, blobUUID.toString())));
+      assertEquals(store.registerCalls.get(), store.releaseCalls.get());
+    }
+  }
+
+  /** A blob that really is unknown reports that, rather than claiming a pending delete. */
+  public void testUnknownBlobIsNotReportedAsPendingDelete() throws IOException {
+    int size = 3 * COMPRESSION_BLOCK_SIZE + 7;
+    byte[] data = randomBytes(size);
+    String name = "_2.cfs";
+    writeFile(name, data);
+    dir.sync(List.of(name));
+
+    TestBlobStore store = new TestBlobStore();
+    Path destRoot = createTempDir();
+    Path destIndex = destRoot.resolve("index");
+    BlockingQueue<Runnable> queue = new LinkedBlockingQueue<>();
+    try (BlockCache destCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, destRoot.resolve("cache.tmp"));
+        GCSDirectory dest = newDirectory(destIndex, destCache, false, store.coordinator(), queue)) {
+      // an offset file that no path in this directory ever recorded
+      Files.copy(indexPath.resolve(name), destIndex.resolve(name));
+      NoSuchFileException e =
+          expectThrows(NoSuchFileException.class, () -> dest.openInput(name, IOContext.DEFAULT));
+      assertTrue(e.getMessage(), e.getMessage().contains("unknown GCS blob"));
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
+
+  /** Runs everything currently queued for the node-level register/delete drain thread. */
+  private static void drain(BlockingQueue<Runnable> queue) {
+    Runnable task;
+    while ((task = queue.poll()) != null) {
+      task.run();
+    }
+  }
+
+  /** Copies the raw offset file, as {@code IndexFetcher.DirectoryFile} does on the receive side. */
+  private static void copyRaw(GCSDirectory from, GCSDirectory to, String name) throws IOException {
+    byte[] raw;
+    try (IndexInput in = GCSDirectory.rawDirectoryView(from).openInput(name, IOContext.READONCE)) {
+      raw = new byte[(int) in.length()];
+      in.readBytes(raw, 0, raw.length);
+    }
+    try (IndexOutput out =
+        GCSDirectory.rawDirectoryView(to).createOutput(name, IOContext.DEFAULT)) {
+      out.writeBytes(raw, 0, raw.length);
+    }
+  }
+
+  /**
+   * Installs an offset file into {@code to} the way {@code DirectoryFactory.move()} does: the file
+   * appears on disk without going through {@code createOutput}, then {@code discover()} is told
+   * about it.
+   */
+  private static void moveIn(Path fromDir, GCSDirectory to, Path toDir, String name)
+      throws IOException {
+    Files.copy(fromDir.resolve(name), toDir.resolve(name));
+    to.discover(name);
+  }
+
+  /**
+   * Installs {@code name} into a brand-new directory with a brand-new block cache and reads it back
+   * there, so every byte has to come out of the GCS blob rather than a warm cache — the read that a
+   * surviving-but-deleted blob fails.
+   */
+  private byte[] readWithColdCache(Path sourceIndexDir, String name, int length)
+      throws IOException {
+    Path coldRoot = createTempDir();
+    Path coldIndex = coldRoot.resolve("index");
+    BlockingQueue<Runnable> queue = new LinkedBlockingQueue<>();
+    try (BlockCache coldCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, coldRoot.resolve("cache.tmp"));
+        GCSDirectory cold =
+            newDirectory(coldIndex, coldCache, false, new TestBlobStore().coordinator(), queue)) {
+      moveIn(sourceIndexDir, cold, coldIndex, name);
+      drain(queue);
+      return readFileFrom(cold, name, length);
+    }
+  }
+
+  private static UUID blobUUIDOf(Path offsetFile) throws IOException {
+    return uuidAt(offsetFile, 4);
+  }
+
+  private static UUID segUUIDOf(Path offsetFile) throws IOException {
+    return uuidAt(offsetFile, 20);
+  }
+
+  /** Decodes a UUID at {@code offset} within the 60-byte GCS trailer at the end of the file. */
+  private static UUID uuidAt(Path offsetFile, int offset) throws IOException {
+    byte[] all = Files.readAllBytes(offsetFile);
+    ByteBuffer trailer =
+        ByteBuffer.wrap(all, all.length - 60, 60).order(ByteOrder.LITTLE_ENDIAN).slice();
+    trailer.order(ByteOrder.LITTLE_ENDIAN);
+    return new UUID(trailer.getLong(offset), trailer.getLong(offset + 8));
+  }
 
   private void writeFile(String name, byte[] data) throws IOException {
     try (IndexOutput out = dir.createOutput(name, IOContext.DEFAULT)) {
