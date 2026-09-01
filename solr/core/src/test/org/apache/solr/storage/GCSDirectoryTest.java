@@ -18,6 +18,7 @@ package org.apache.solr.storage;
 
 import static org.apache.solr.storage.CompressingDirectory.COMPRESSION_BLOCK_SIZE;
 
+import com.google.cloud.ReadChannel;
 import com.google.cloud.storage.BlobId;
 import java.io.IOException;
 import java.lang.reflect.Field;
@@ -39,10 +40,25 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.codecs.CodecUtil;
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.StringField;
+import org.apache.lucene.document.TextField;
+import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.MergePolicy;
+import org.apache.lucene.index.Term;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
@@ -52,6 +68,7 @@ import org.apache.solr.SolrTestCaseJ4;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.util.EnvUtils;
 import org.apache.solr.common.util.ExecutorUtil;
+import org.apache.solr.handler.GcsCompareFileProbe;
 
 public class GCSDirectoryTest extends SolrTestCaseJ4 {
 
@@ -850,6 +867,719 @@ public class GCSDirectoryTest extends SolrTestCaseJ4 {
   }
 
   // ---------------------------------------------------------------------------
+  // Two-generation replication onto a follower that already holds a blob-backed index
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Bug C, in the shape the cluster hits it: a real {@link IndexWriter} produces a merged, compound
+   * segment on the leader; a follower installs it the way {@code IndexFetcher} does and opens a
+   * reader over it. The first merge generation replicates fine. The second one is what fails.
+   */
+  public void testTwoMergeGenerationsReplicateToFollower() throws IOException {
+    TestBlobStore store = new TestBlobStore();
+    Path leaderRoot = createTempDir();
+    Path followerRoot = createTempDir();
+    Path leaderIndex = leaderRoot.resolve("index");
+    Path followerIndex = followerRoot.resolve("index");
+    BlockingQueue<Runnable> leaderQueue = new LinkedBlockingQueue<>();
+    BlockingQueue<Runnable> followerQueue = new LinkedBlockingQueue<>();
+    try (BlockCache leaderCache =
+            new BlockCache(64L * COMPRESSION_BLOCK_SIZE, leaderRoot.resolve("cache.tmp"));
+        BlockCache followerCache =
+            new BlockCache(64L * COMPRESSION_BLOCK_SIZE, followerRoot.resolve("cache.tmp"));
+        GCSDirectory leader =
+            newDirectory(leaderIndex, leaderCache, false, store.coordinator(), leaderQueue);
+        GCSDirectory follower =
+            newDirectory(followerIndex, followerCache, false, store.coordinator(), followerQueue)) {
+
+      // Enough docs that a merged segment spans several compression blocks, whatever
+      // solr.compressionBlockKilobytes is set to; otherwise the whole .cfs fits in the
+      // locally-held tail block and no GCS read path is exercised at all.
+      final int gen = Math.max(400, 4 * COMPRESSION_BLOCK_SIZE / 96);
+      IndexWriterConfig iwc = newCompoundFileWriterConfig();
+      try (IndexWriter w = new IndexWriter(leader, iwc)) {
+        // generation 1
+        addDocs(w, 0, gen);
+        w.commit();
+        addDocs(w, gen, gen);
+        w.commit();
+        w.forceMerge(1);
+        w.commit();
+        drain(leaderQueue);
+        replicate(leaderIndex, leader, follower, followerIndex);
+        drain(followerQueue);
+        assertGcsBacked(follower, followerIndex, 1);
+        assertReaderSees(follower, 2 * gen);
+
+        // generation 2 — the merge that takes the replica down
+        addDocs(w, 2 * gen, gen);
+        w.commit();
+        w.forceMerge(1);
+        w.commit();
+        drain(leaderQueue);
+        replicate(leaderIndex, leader, follower, followerIndex);
+        drain(followerQueue);
+        assertGcsBacked(follower, followerIndex, 1);
+        assertReaderSees(follower, 3 * gen);
+      }
+
+      // and the replica has to come back up on its own on-disk state, which is where the
+      // CorruptIndexException actually surfaces in the cluster: core load after a restart.
+      try (BlockCache coldCache =
+              new BlockCache(64L * COMPRESSION_BLOCK_SIZE, followerRoot.resolve("cold.tmp"));
+          GCSDirectory reopened =
+              newDirectory(followerIndex, coldCache, false, store.coordinator(), followerQueue)) {
+        drain(followerQueue);
+        assertReaderSees(reopened, 3 * gen);
+      }
+    }
+  }
+
+  private static IndexWriterConfig newCompoundFileWriterConfig() {
+    IndexWriterConfig iwc = new IndexWriterConfig(new StandardAnalyzer());
+    iwc.setUseCompoundFile(true);
+    iwc.setCodec(org.apache.lucene.codecs.Codec.getDefault());
+    MergePolicy mp = iwc.getMergePolicy();
+    mp.setNoCFSRatio(1.0);
+    iwc.setMergePolicy(mp);
+    iwc.setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH);
+    return iwc;
+  }
+
+  private static void addDocs(IndexWriter w, int from, int count) throws IOException {
+    for (int i = from; i < from + count; i++) {
+      Document doc = new Document();
+      doc.add(
+          new StringField("id", Integer.toString(i), org.apache.lucene.document.Field.Store.YES));
+      StringBuilder body = new StringBuilder();
+      body.append("term").append(i % 97).append(' ').append("term").append(i % 13);
+      for (int j = 0; j < 12; j++) {
+        body.append(" w").append((i * 31 + j * 7) % 4093);
+      }
+      doc.add(new TextField("body", body.toString(), org.apache.lucene.document.Field.Store.YES));
+      w.addDocument(doc);
+    }
+  }
+
+  /**
+   * Installs every file the leader has that the follower lacks, the way {@code IndexFetcher} does
+   * (raw byte copy into place plus {@code discover()}), then drops files the leader no longer has.
+   */
+  private static void replicate(
+      Path leaderIndex, GCSDirectory leader, GCSDirectory follower, Path followerIndex)
+      throws IOException {
+    Set<String> leaderFiles = new HashSet<>(List.of(leader.listAll()));
+    for (String f : follower.listAll()) {
+      if (!leaderFiles.contains(f)) {
+        follower.deleteFile(f);
+      }
+    }
+    Set<String> followerFiles = new HashSet<>(List.of(follower.listAll()));
+    for (String f : leaderFiles) {
+      if (f.endsWith(".lock") || followerFiles.contains(f)) {
+        continue;
+      }
+      moveIn(leaderIndex, follower, followerIndex, f);
+    }
+  }
+
+  /**
+   * Fails unless at least {@code min} of the directory's {@code .cfs} files are actually
+   * blob-backed — i.e. the local offset file is shorter than the logical file it stands for. Guards
+   * the replication tests against silently degenerating into a local-only exercise.
+   */
+  private static void assertGcsBacked(GCSDirectory dir, Path indexDir, int min) throws IOException {
+    int n = 0;
+    List<String> seen = new ArrayList<>();
+    for (String name : dir.listAll()) {
+      if (!name.endsWith(".cfs")) continue;
+      long logical = dir.fileLength(name);
+      long local = Files.size(indexDir.resolve(name));
+      // multi-block: at least a few blocks have to live in GCS rather than in the local tail
+      boolean backed = local < logical && logical >= 3L * COMPRESSION_BLOCK_SIZE;
+      seen.add(name + " local=" + local + " logical=" + logical);
+      if (backed) n++;
+    }
+    assertTrue("expected >= " + min + " GCS-backed .cfs, saw " + seen, n >= min);
+  }
+
+  private static void assertReaderSees(GCSDirectory dir, int expectedDocs) throws IOException {
+    try (DirectoryReader r = DirectoryReader.open(dir)) {
+      assertEquals(expectedDocs, r.numDocs());
+      IndexSearcher s = new IndexSearcher(r);
+      // touch postings for every term bucket, so the .pos/.doc regions are actually read
+      int total = 0;
+      for (int i = 0; i < 97; i++) {
+        total += s.count(new TermQuery(new Term("body", "term" + i)));
+      }
+      assertTrue("expected postings hits, got " + total, total > 0);
+    }
+  }
+
+  /**
+   * Same boundary sweep as {@link #testRoundTripAtBlockBoundaries}, but every read is served by a
+   * <em>different</em> directory than the one that wrote the file, with its own empty block cache.
+   *
+   * <p>This is the path a PULL replica takes and the one the same-directory sweep cannot reach:
+   * after {@code createOutput}, the writer has already published a {@code BlocksStruct} for the
+   * blob, so a read back through the writing directory reuses those in-memory block offsets and
+   * never parses them off disk. A receiving directory has no such struct and has to derive
+   * everything from the offset file's trailer.
+   */
+  public void testColdReadAtBlockBoundaries() throws IOException {
+    int buf = GCSDirectoryFactory.GCS_WRITE_BUFFER_SIZE;
+    int[] sizes = {
+      1,
+      COMPRESSION_BLOCK_SIZE - 1,
+      COMPRESSION_BLOCK_SIZE,
+      COMPRESSION_BLOCK_SIZE + 1,
+      2 * COMPRESSION_BLOCK_SIZE - 1,
+      2 * COMPRESSION_BLOCK_SIZE,
+      2 * COMPRESSION_BLOCK_SIZE + 1,
+      5 * COMPRESSION_BLOCK_SIZE - 1,
+      5 * COMPRESSION_BLOCK_SIZE,
+      5 * COMPRESSION_BLOCK_SIZE + 1,
+      buf - 1,
+      buf,
+      buf + 1,
+    };
+    for (int si = 0; si < sizes.length; si++) {
+      int size = sizes[si];
+      byte[] data = randomBytes(size);
+      String name = "_c" + si + ".cfs";
+      writeFile(name, data);
+      dir.sync(List.of(name));
+      assertArrayEquals(
+          "cold read mismatch at size=" + size, data, readWithColdCache(indexPath, name, size));
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Replication must be able to tell two GCS-backed segments apart
+  // ---------------------------------------------------------------------------
+
+  /**
+   * The precondition that makes a length-only comparison unsound for GCS-backed files: a local
+   * offset file is {@code [tail bytes][ZInt block deltas][60-byte trailer]}, so its length is very
+   * nearly content-independent — it is essentially {@code logicalLength % COMPRESSION_BLOCK_SIZE}
+   * plus a handful of bytes. Two segments with nothing in common, backed by different blobs, come
+   * out exactly the same size on local disk.
+   */
+  public void testDifferentSegmentsShareOffsetFileLength() throws IOException {
+    int size = 5 * COMPRESSION_BLOCK_SIZE + 7;
+    Path otherRoot = createTempDir();
+    Path otherIndex = otherRoot.resolve("index");
+    try (BlockCache otherCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, otherRoot.resolve("cache.tmp"));
+        GCSDirectory other =
+            newDirectory(
+                otherIndex,
+                otherCache,
+                false,
+                new RecordingBlobLifecycleCoordinator(),
+                new LinkedBlockingQueue<>())) {
+      writeFile("_2.cfs", constantBytes(size, (byte) 1));
+      dir.sync(List.of("_2.cfs"));
+      writeTo(other, "_2.cfs", constantBytes(size, (byte) 2));
+      other.sync(List.of("_2.cfs"));
+
+      assertNotEquals(
+          "test needs two distinct blobs",
+          blobUUIDOf(indexPath.resolve("_2.cfs")),
+          blobUUIDOf(otherIndex.resolve("_2.cfs")));
+      assertEquals(
+          "two unrelated GCS-backed segments, identical on-disk length",
+          Files.size(indexPath.resolve("_2.cfs")),
+          Files.size(otherIndex.resolve("_2.cfs")));
+    }
+  }
+
+  /**
+   * Bug C. A PULL replica holds generation 1's {@code _2.cfs}; the leader now has a different
+   * {@code _2.cfs} for generation 2, backed by a different blob. {@code IndexFetcher.compareFile}
+   * has to report those as different, or the replica keeps its stale {@code .cfs} while taking the
+   * leader's new {@code .cfe}/{@code .si}/{@code segments_N} — a mixed-generation index whose
+   * sub-file offsets point into the wrong blob. That reads back as {@code CorruptIndexException:
+   * codec footer mismatch}, with no GCS fetch for the new blob, because the new blob is never
+   * referenced at all.
+   *
+   * <p>What made this reachable: the leader advertises a checksum read off its <em>raw</em>
+   * directory view, and a GCS-backed offset file ends in the GCS trailer rather than a Lucene codec
+   * footer, so {@code CodecUtil.retrieveChecksum} cannot produce one. With no checksum on either
+   * side, {@code compareFile} falls back to comparing lengths, which {@link
+   * #testDifferentSegmentsShareOffsetFileLength} shows cannot distinguish these files.
+   */
+  public void testCompareFileRejectsStaleGcsBackedFile() throws IOException {
+    int size = 5 * COMPRESSION_BLOCK_SIZE + 7;
+    Path leaderRoot = createTempDir();
+    Path leaderIndex = leaderRoot.resolve("index");
+    try (BlockCache leaderCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, leaderRoot.resolve("cache.tmp"));
+        GCSDirectory leader =
+            newDirectory(
+                leaderIndex,
+                leaderCache,
+                false,
+                new RecordingBlobLifecycleCoordinator(),
+                new LinkedBlockingQueue<>())) {
+      // the replica's generation 1, and the leader's generation 2, under the same name
+      writeFile("_2.cfs", constantBytes(size, (byte) 1));
+      dir.sync(List.of("_2.cfs"));
+      writeTo(leader, "_2.cfs", constantBytes(size, (byte) 2));
+      leader.sync(List.of("_2.cfs"));
+
+      Directory leaderRaw = GCSDirectory.rawDirectoryView(leader);
+      Directory followerRaw = GCSDirectory.rawDirectoryView(dir);
+
+      // what ReplicationAPIBase advertises for the leader's file
+      long advertisedSize;
+      long advertisedChecksum;
+      try (IndexInput in = leaderRaw.openInput("_2.cfs", IOContext.READONCE)) {
+        advertisedSize = in.length();
+        advertisedChecksum = advertisedChecksum(in);
+      }
+
+      assertNotEquals(
+          "leader advertised no usable checksum for a GCS-backed file", 0L, advertisedChecksum);
+      assertTrue(
+          "comparison fell back to file length instead of comparing checksums",
+          GcsCompareFileProbe.checkSummed(
+              followerRaw, "_2.cfs", advertisedSize, advertisedChecksum));
+      assertFalse(
+          "stale generation-1 .cfs reported as identical to the leader's generation-2 .cfs;"
+              + " the replica will keep it and mix generations",
+          GcsCompareFileProbe.equal(followerRaw, "_2.cfs", advertisedSize, advertisedChecksum));
+    }
+  }
+
+  /**
+   * The other half of the contract: a file the replica already holds a byte-identical copy of must
+   * still compare equal, or every poll re-downloads the whole index.
+   */
+  public void testCompareFileAcceptsIdenticalGcsBackedFile() throws IOException {
+    int size = 5 * COMPRESSION_BLOCK_SIZE + 7;
+    String name = "_2.cfs";
+    writeFile(name, randomBytes(size));
+    dir.sync(List.of(name));
+
+    TestBlobStore store = new TestBlobStore();
+    Path followerRoot = createTempDir();
+    Path followerIndex = followerRoot.resolve("index");
+    BlockingQueue<Runnable> queue = new LinkedBlockingQueue<>();
+    try (BlockCache followerCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, followerRoot.resolve("cache.tmp"));
+        GCSDirectory follower =
+            newDirectory(followerIndex, followerCache, false, store.coordinator(), queue)) {
+      moveIn(indexPath, follower, followerIndex, name);
+      drain(queue);
+
+      long advertisedSize;
+      long advertisedChecksum;
+      try (IndexInput in = GCSDirectory.rawDirectoryView(dir).openInput(name, IOContext.READONCE)) {
+        advertisedSize = in.length();
+        advertisedChecksum = advertisedChecksum(in);
+      }
+      Directory followerRaw = GCSDirectory.rawDirectoryView(follower);
+      assertTrue(
+          "an identical local copy was reported as different; every poll would re-download it",
+          GcsCompareFileProbe.equal(followerRaw, name, advertisedSize, advertisedChecksum));
+    }
+  }
+
+  /**
+   * Mirrors the leader-side checksum in {@code ReplicationAPIBase.getFileList}, including the part
+   * that matters for what {@code compareFile} then does: {@code FileMetaData.checksum} is a
+   * primitive {@code long}, so a checksum that could not be read is advertised as {@code 0}, not as
+   * absent. The follower therefore always enters {@code compareFile}'s {@code
+   * backupIndexFileChecksum != null} branch; what makes it fall through to a length comparison is
+   * its own {@code retrieveChecksum} throwing on the local offset file and leaving {@code
+   * checkSummed} false.
+   */
+  private static long advertisedChecksum(IndexInput in) {
+    try {
+      return GCSDirectory.replicationChecksum(in);
+    } catch (Exception e) {
+      return 0L; // no codec footer and no GCS trailer
+    }
+  }
+
+  /**
+   * Block offsets are reconstructed on a receiving node from ZInt deltas between consecutive
+   * <em>compressed</em> block sizes, so the regime that actually stresses that chain is one where
+   * those sizes swing hard from block to block. Uniform random data (every block incompressible)
+   * and constant data (every block tiny) both produce deltas of nearly zero and exercise almost
+   * nothing; real merge output does not look like either.
+   *
+   * <p>This builds a file whose blocks alternate between highly compressible and incompressible, so
+   * successive deltas swing by most of a block, then reads it back through a directory that has to
+   * derive the layout from the offset file rather than from the writer's published one.
+   */
+  public void testColdReadWithHighlyVariableBlockSizes() throws IOException {
+    int blocks = 6;
+    int size = blocks * COMPRESSION_BLOCK_SIZE + 7;
+    byte[] data = new byte[size];
+    for (int b = 0; b < blocks; b++) {
+      int from = b * COMPRESSION_BLOCK_SIZE;
+      switch (b % 3) {
+        case 0: // compresses to almost nothing
+          Arrays.fill(data, from, from + COMPRESSION_BLOCK_SIZE, (byte) (0x40 + b));
+          break;
+        case 1: // incompressible
+          byte[] rnd = randomBytes(COMPRESSION_BLOCK_SIZE);
+          System.arraycopy(rnd, 0, data, from, COMPRESSION_BLOCK_SIZE);
+          break;
+        default: // partially compressible: a short repeating pattern
+          for (int i = 0; i < COMPRESSION_BLOCK_SIZE; i++) {
+            data[from + i] = (byte) ((i % 7) == 0 ? random().nextInt(256) : (i % 11));
+          }
+          break;
+      }
+    }
+    byte[] tail = randomBytes(7);
+    System.arraycopy(tail, 0, data, blocks * COMPRESSION_BLOCK_SIZE, 7);
+
+    String name = "_2.cfs";
+    writeFile(name, data);
+    dir.sync(List.of(name));
+
+    assertArrayEquals(
+        "cold sequential read with variable block sizes",
+        data,
+        readWithColdCache(indexPath, name, size));
+
+    // and random access, the way retrieveChecksum reaches the end of a sub-file slice rather than
+    // streaming the whole file
+    TestBlobStore store = new TestBlobStore();
+    Path coldRoot = createTempDir();
+    Path coldIndex = coldRoot.resolve("index");
+    BlockingQueue<Runnable> queue = new LinkedBlockingQueue<>();
+    try (BlockCache coldCache =
+            new BlockCache(4L * COMPRESSION_BLOCK_SIZE, coldRoot.resolve("cache.tmp"));
+        GCSDirectory cold = newDirectory(coldIndex, coldCache, false, store.coordinator(), queue)) {
+      moveIn(indexPath, cold, coldIndex, name);
+      drain(queue);
+      try (IndexInput in = cold.openInput(name, IOContext.DEFAULT)) {
+        for (int b = 0; b < blocks; b++) {
+          // last 16 bytes of each block, i.e. a footer-shaped read at a block boundary
+          long pos = (long) (b + 1) * COMPRESSION_BLOCK_SIZE - 16;
+          in.seek(pos);
+          byte[] got = new byte[16];
+          in.readBytes(got, 0, 16);
+          assertArrayEquals(
+              "random access at block " + b + " boundary (pos=" + pos + ")",
+              Arrays.copyOfRange(data, (int) pos, (int) pos + 16),
+              got);
+        }
+      }
+    }
+  }
+
+  /**
+   * Exercises the range-preload path, which nothing else here reaches. {@code GCSIndexInput.supply}
+   * only takes it for a <em>sub-slice</em> — {@code logicalRoot == FALSE}, i.e. a slice of a slice,
+   * which is what a postings reader holds inside a compound file — and only when that slice spans
+   * blocks that are not yet cached. It then reads one range from a single channel and hands the
+   * open channel to a background task that populates the remaining blocks into the shared {@code
+   * accessMapped} while foreground readers are using it.
+   *
+   * <p>So the interesting case is several readers pulling overlapping sub-slices of one blob at
+   * once, out of a cache too small to hold it, which is what a searcher opening over a freshly
+   * fetched compound segment does.
+   */
+  public void testConcurrentSubSliceReadsOverRangePreload() throws Exception {
+    int blocks = 8;
+    int size = blocks * COMPRESSION_BLOCK_SIZE + 137;
+    byte[] data = randomBytes(size);
+    String name = "_2.cfs";
+    writeFile(name, data);
+    dir.sync(List.of(name));
+
+    TestBlobStore store = new TestBlobStore();
+    Path coldRoot = createTempDir();
+    Path coldIndex = coldRoot.resolve("index");
+    BlockingQueue<Runnable> queue = new LinkedBlockingQueue<>();
+    // deliberately smaller than the file, so blocks are evicted and re-fetched under contention
+    try (BlockCache coldCache =
+            new BlockCache(3L * COMPRESSION_BLOCK_SIZE, coldRoot.resolve("cache.tmp"));
+        GCSDirectory cold = newDirectory(coldIndex, coldCache, false, store.coordinator(), queue)) {
+      moveIn(indexPath, cold, coldIndex, name);
+      drain(queue);
+
+      int threads = 6;
+      ExecutorService pool = Executors.newFixedThreadPool(threads);
+      List<Future<?>> futures = new ArrayList<>();
+      AtomicReference<Throwable> failure = new AtomicReference<>();
+      CountDownLatch start = new CountDownLatch(1);
+      try (IndexInput root = cold.openInput(name, IOContext.DEFAULT)) {
+        for (int t = 0; t < threads; t++) {
+          final int seed = t;
+          futures.add(
+              pool.submit(
+                  () -> {
+                    try {
+                      start.await();
+                      IndexInput mine = root.clone();
+                      ThreadLocalRandom rnd = ThreadLocalRandom.current();
+                      for (int iter = 0; iter < 40; iter++) {
+                        // a "logical sub-file" of the compound file, then a slice within it —
+                        // two levels, which is what makes logicalRoot FALSE
+                        int subOff = rnd.nextInt(size / 2);
+                        int subLen = Math.max(1, rnd.nextInt(size - subOff));
+                        IndexInput logical = mine.slice("sub" + seed, subOff, subLen);
+                        int inner = rnd.nextInt(subLen);
+                        int innerLen = Math.min(subLen - inner, 2 * COMPRESSION_BLOCK_SIZE + 13);
+                        IndexInput sub = logical.slice("inner" + seed, inner, innerLen);
+                        byte[] got = new byte[innerLen];
+                        sub.seek(0);
+                        sub.readBytes(got, 0, innerLen);
+                        int from = subOff + inner;
+                        assertArrayEquals(
+                            "sub-slice mismatch at [" + from + ", " + (from + innerLen) + ")",
+                            Arrays.copyOfRange(data, from, from + innerLen),
+                            got);
+                      }
+                    } catch (Throwable e) {
+                      failure.compareAndSet(null, e);
+                    }
+                    return null;
+                  }));
+        }
+        start.countDown();
+        for (Future<?> f : futures) {
+          f.get(120, TimeUnit.SECONDS);
+        }
+      } finally {
+        ExecutorUtil.shutdownAndAwaitTermination(pool);
+      }
+      if (failure.get() != null) {
+        throw new AssertionError("concurrent sub-slice read failed", failure.get());
+      }
+    }
+  }
+
+  /**
+   * A block fetch is a ranged GET, and nothing in the GCS client's {@link ReadChannel} tells the
+   * caller whether the server honoured the range — it hands back a byte stream, not a status code.
+   * An endpoint that ignores {@code Range} and serves the whole object from byte 0 therefore
+   * satisfies every length check on the read path while feeding block 0's bytes to every reader,
+   * and LZ4 decodes them into a full-size buffer without complaint.
+   *
+   * <p>That is not hypothetical: {@code fullstorydev/gcsemulator} does exactly this, answering
+   * {@code Range: bytes=500000-500099} with HTTP 200 and the entire object. Silently returning a
+   * wrong-but-plausible block is the worst outcome available — it corrupts an index and surfaces
+   * later as a codec footer mismatch on an unrelated slice. This asserts the read path fails loudly
+   * and names the problem instead.
+   */
+  public void testRangeIgnoringEndpointIsDetectedNotSilentlyMisread() throws IOException {
+    assumeTrue("needs the in-memory GCS mock", localMockStorage);
+
+    com.google.cloud.storage.Storage raw =
+        com.google.cloud.storage.contrib.nio.testing.LocalStorageHelper.customOptions(false)
+            .getService();
+    Storage honest = Storage.of(raw);
+    Storage rangeIgnoring = Storage.of(rangeIgnoringProxy(raw));
+
+    int size = 4 * COMPRESSION_BLOCK_SIZE + 11;
+    byte[] data = randomBytes(size);
+    String name = "_2.cfs";
+
+    Path writerRoot = createTempDir();
+    Path writerIndex = writerRoot.resolve("index");
+    Path readerRoot = createTempDir();
+    Path readerIndex = readerRoot.resolve("index");
+    BlockingQueue<Runnable> queue = new LinkedBlockingQueue<>();
+    TestBlobStore store = new TestBlobStore();
+    try (BlockCache writerCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, writerRoot.resolve("cache.tmp"));
+        BlockCache readerCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, readerRoot.resolve("cache.tmp"));
+        GCSDirectory writer =
+            new LocalGCSDirectory(
+                writerIndex,
+                BUCKET,
+                honest,
+                writerCache,
+                ioExec,
+                false,
+                bufferPool,
+                store.coordinator(),
+                queue);
+        GCSDirectory reader =
+            new LocalGCSDirectory(
+                readerIndex,
+                BUCKET,
+                rangeIgnoring,
+                readerCache,
+                ioExec,
+                false,
+                bufferPool,
+                store.coordinator(),
+                queue)) {
+      writeTo(writer, name, data);
+      writer.sync(List.of(name));
+      drain(queue);
+
+      moveIn(writerIndex, reader, readerIndex, name);
+      drain(queue);
+
+      // block 0 is unaffected (its range starts at 0, so the wrong answer is the right one);
+      // the first block past it is where a range-ignoring endpoint diverges
+      CorruptIndexException e =
+          expectThrows(CorruptIndexException.class, () -> readFileFrom(reader, name, size));
+      assertTrue(e.getMessage(), e.getMessage().contains("not the bytes that were requested"));
+      // whichever way it manifests -- a short/long consumed count, or the decompressor running off
+      // the end of the input -- it must arrive as CorruptIndexException naming the blob, never as a
+      // raw ArrayIndexOutOfBoundsException from inside LZ4 and never as silently wrong bytes
+      assertTrue(e.getMessage(), e.getMessage().contains("gcs:"));
+    }
+  }
+
+  /** Wraps a GCS client so every {@link ReadChannel} ignores {@code seek}, as gcsemulator does. */
+  private static com.google.cloud.storage.Storage rangeIgnoringProxy(
+      com.google.cloud.storage.Storage delegate) {
+    return (com.google.cloud.storage.Storage)
+        java.lang.reflect.Proxy.newProxyInstance(
+            GCSDirectoryTest.class.getClassLoader(),
+            new Class<?>[] {com.google.cloud.storage.Storage.class},
+            (proxy, method, args) -> {
+              Object result;
+              try {
+                result = method.invoke(delegate, args);
+              } catch (java.lang.reflect.InvocationTargetException ite) {
+                throw ite.getCause();
+              }
+              if ("reader".equals(method.getName()) && result instanceof ReadChannel) {
+                return new RangeIgnoringReadChannel((ReadChannel) result);
+              }
+              return result;
+            });
+  }
+
+  /** Honours {@code limit} but drops {@code seek}, so every read starts at byte 0. */
+  private static final class RangeIgnoringReadChannel implements ReadChannel {
+    private final ReadChannel delegate;
+
+    RangeIgnoringReadChannel(ReadChannel delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public int read(ByteBuffer dst) throws IOException {
+      return delegate.read(dst);
+    }
+
+    @Override
+    public boolean isOpen() {
+      return delegate.isOpen();
+    }
+
+    @Override
+    public void close() {
+      delegate.close();
+    }
+
+    @Override
+    public void seek(long position) {
+      // deliberately ignored
+    }
+
+    @Override
+    public void setChunkSize(int chunkSize) {
+      delegate.setChunkSize(chunkSize);
+    }
+
+    @Override
+    public com.google.cloud.RestorableState<ReadChannel> capture() {
+      return delegate.capture();
+    }
+
+    @Override
+    public ReadChannel limit(long limit) {
+      delegate.limit(limit);
+      return this;
+    }
+
+    @Override
+    public long limit() {
+      return delegate.limit();
+    }
+  }
+
+  /**
+   * The non-obvious half of why a range-ignoring endpoint breaks some reads and not others: a fetch
+   * is only wrong when it <em>starts</em> at a non-zero offset. A GET for block 0 asks for {@code
+   * bytes=0-...}, and "the whole object from byte 0" is exactly what that range means, so the
+   * answer is accidentally correct.
+   *
+   * <p>This is what makes the failure look intermittent from outside — an index small enough that
+   * every fetch begins at block 0 reads perfectly against a broken endpoint, and only grows teeth
+   * once a segment is large enough to need a second, non-zero-offset fetch.
+   */
+  public void testRangeIgnoringEndpointStillServesBlockZeroCorrectly() throws IOException {
+    assumeTrue("needs the in-memory GCS mock", localMockStorage);
+
+    com.google.cloud.storage.Storage raw =
+        com.google.cloud.storage.contrib.nio.testing.LocalStorageHelper.customOptions(false)
+            .getService();
+    Storage honest = Storage.of(raw);
+    Storage rangeIgnoring = Storage.of(rangeIgnoringProxy(raw));
+
+    int size = 4 * COMPRESSION_BLOCK_SIZE + 11;
+    byte[] data = randomBytes(size);
+    String name = "_2.cfs";
+
+    Path writerRoot = createTempDir();
+    Path writerIndex = writerRoot.resolve("index");
+    Path readerRoot = createTempDir();
+    Path readerIndex = readerRoot.resolve("index");
+    BlockingQueue<Runnable> queue = new LinkedBlockingQueue<>();
+    TestBlobStore store = new TestBlobStore();
+    try (BlockCache writerCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, writerRoot.resolve("cache.tmp"));
+        BlockCache readerCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, readerRoot.resolve("cache.tmp"));
+        GCSDirectory writer =
+            new LocalGCSDirectory(
+                writerIndex,
+                BUCKET,
+                honest,
+                writerCache,
+                ioExec,
+                false,
+                bufferPool,
+                store.coordinator(),
+                queue);
+        GCSDirectory reader =
+            new LocalGCSDirectory(
+                readerIndex,
+                BUCKET,
+                rangeIgnoring,
+                readerCache,
+                ioExec,
+                false,
+                bufferPool,
+                store.coordinator(),
+                queue)) {
+      writeTo(writer, name, data);
+      writer.sync(List.of(name));
+      drain(queue);
+      moveIn(writerIndex, reader, readerIndex, name);
+      drain(queue);
+
+      // block 0 only: the one fetch this needs starts at offset 0, so it is served correctly
+      // even though the endpoint ignores the range entirely
+      byte[] firstBlock = new byte[COMPRESSION_BLOCK_SIZE];
+      try (IndexInput in = reader.openInput(name, IOContext.DEFAULT)) {
+        in.readBytes(firstBlock, 0, COMPRESSION_BLOCK_SIZE);
+      }
+      assertArrayEquals(
+          "a read confined to block 0 is unaffected by a range-ignoring endpoint",
+          Arrays.copyOfRange(data, 0, COMPRESSION_BLOCK_SIZE),
+          firstBlock);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
 
@@ -922,6 +1652,13 @@ public class GCSDirectoryTest extends SolrTestCaseJ4 {
     return new UUID(trailer.getLong(offset), trailer.getLong(offset + 8));
   }
 
+  /** Writes a file through {@code d}'s GCS-backed output path, as a merge does. */
+  private static void writeTo(GCSDirectory d, String name, byte[] data) throws IOException {
+    try (IndexOutput out = d.createOutput(name, IOContext.DEFAULT)) {
+      out.writeBytes(data, 0, data.length);
+    }
+  }
+
   private void writeFile(String name, byte[] data) throws IOException {
     try (IndexOutput out = dir.createOutput(name, IOContext.DEFAULT)) {
       out.writeBytes(data, 0, data.length);
@@ -941,6 +1678,17 @@ public class GCSDirectoryTest extends SolrTestCaseJ4 {
       in.readBytes(result, 0, length);
     }
     return result;
+  }
+
+  /**
+   * {@code len} copies of {@code b}. Two such files of equal length compress to identical block
+   * sizes, so their offset files carry identical ZInt deltas and come out exactly the same size —
+   * the collision that makes a length-only comparison unsound.
+   */
+  private static byte[] constantBytes(int len, byte b) {
+    byte[] out = new byte[len];
+    Arrays.fill(out, b);
+    return out;
   }
 
   private byte[] randomBytes(int len) {

@@ -87,7 +87,6 @@ import java.util.stream.Collectors;
 import java.util.zip.Adler32;
 import java.util.zip.Checksum;
 import java.util.zip.InflaterInputStream;
-import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.index.IndexCommit;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.SegmentInfos;
@@ -1341,7 +1340,11 @@ public class IndexFetcher {
 
         if (backupIndexFileChecksum != null) {
           try {
-            indexFileChecksum = CodecUtil.retrieveChecksum(indexInput);
+            // Not CodecUtil.retrieveChecksum: for a GCS-backed file the local bytes are the
+            // offset file, whose trailer is the GCS trailer and not a codec footer. Falling back
+            // to a length comparison for those is unsound — offset-file length is very nearly
+            // content-independent, so a stale segment compares equal to an unrelated new one.
+            indexFileChecksum = GCSDirectory.replicationChecksum(indexInput);
             compareResult.checkSummed = true;
           } catch (Exception e) {
             log.warn("Could not retrieve checksum from file.", e);

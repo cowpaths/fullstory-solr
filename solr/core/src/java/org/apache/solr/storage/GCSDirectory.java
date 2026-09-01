@@ -70,6 +70,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntUnaryOperator;
 import java.util.stream.Collectors;
 import java.util.zip.CRC32;
+import org.apache.lucene.codecs.CodecUtil;
+import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.internal.hppc.IntArrayList;
@@ -141,6 +143,53 @@ import org.slf4j.LoggerFactory;
 public class GCSDirectory extends SizeAwareDirectory {
 
   private static final Logger log = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
+
+  /**
+   * Checksum of a replication file opened on a {@link #rawDirectoryView(Directory) raw directory
+   * view}, for use on both sides of the replication protocol.
+   *
+   * <p>An ordinary Lucene index file ends in a codec footer holding a CRC of everything before it,
+   * and {@link CodecUtil#retrieveChecksum} reads that footer directly. A GCS-backed file does not:
+   * what sits on local disk is the offset file, and it ends in this class's 60-byte trailer
+   * instead. {@code retrieveChecksum} therefore throws for every GCS-backed file, on the leader
+   * (which then advertises no checksum at all) as well as on the follower.
+   *
+   * <p>That is not a cosmetic gap. With no checksum on either side, {@code
+   * IndexFetcher.compareFile} falls back to deciding equality by file length — and an offset file's
+   * length is very nearly content-independent, being {@code logicalLength % COMPRESSION_BLOCK_SIZE}
+   * plus a handful of ZInt block deltas plus the trailer. Two segments with nothing in common,
+   * backed by different blobs, routinely come out exactly the same size, so a replica keeps its
+   * stale {@code .cfs} while accepting the leader's new {@code .cfe}, {@code .si} and {@code
+   * segments_N}. The resulting mixed-generation index resolves sub-file offsets against the wrong
+   * blob and fails to open with {@code CorruptIndexException: codec footer mismatch}.
+   *
+   * <p>So for a GCS-backed file the checksum is a CRC32 over the whole offset file. Offset files
+   * are small (a partial block plus deltas), and byte-equality of two of them implies the same blob
+   * UUID and the same logical length — exactly the question replication is asking. Files without
+   * the GCS trailer, including local-only {@code .cfs} files too small to have produced a blob, are
+   * unaffected and still read their codec footer.
+   *
+   * @throws IOException if neither a GCS trailer nor a readable codec footer is present
+   */
+  public static long replicationChecksum(IndexInput in) throws IOException {
+    long length = in.length();
+    if (length >= OFFSET_FILE_HEADER_SIZE) {
+      in.seek(length - Long.BYTES);
+      if (in.readLong() == GCS_BACKED_MAGIC) {
+        in.seek(0);
+        CRC32 crc = new CRC32();
+        byte[] buf = new byte[Math.toIntExact(Math.min(length, 8192))];
+        for (long remaining = length; remaining > 0; ) {
+          int n = (int) Math.min(buf.length, remaining);
+          in.readBytes(buf, 0, n);
+          crc.update(buf, 0, n);
+          remaining -= n;
+        }
+        return crc.getValue();
+      }
+    }
+    return CodecUtil.retrieveChecksum(in);
+  }
 
   public static Directory rawDirectoryView(Directory dir) {
     Directory unwrapped = FilterDirectory.unwrap(dir);
@@ -1681,6 +1730,52 @@ public class GCSDirectory extends SizeAwareDirectory {
    * consumed. This prevents unbounded pre-parsing of surplus {@code ReadObjectResponse} messages
    * into the zero-copy lifecycle manager's unclosed-streams map.
    */
+  /**
+   * Decompresses one block and verifies that doing so consumed exactly the compressed bytes the
+   * block was supposed to occupy.
+   *
+   * <p>{@link CompressingDirectory#decompress} returns how many compressed bytes it read, and the
+   * writer records each block's compressed length exactly, so for the right block the two always
+   * agree. They disagree when the bytes handed to us are not the bytes we asked for.
+   *
+   * <p>That is worth catching here rather than trusting. A block fetch is a ranged GET, and nothing
+   * on the read path confirms the response actually honoured the range — the GCS client hands back
+   * a byte stream, not a status code. An endpoint that ignores {@code Range} and returns the object
+   * from byte 0 (some emulators do) satisfies every length check on this path while feeding block 0
+   * to every reader. LZ4 will happily decode those bytes into a full-size buffer, so without this
+   * check the failure surfaces far away as a codec footer mismatch on some unrelated slice, and the
+   * index is silently wrong rather than loudly broken.
+   */
+  private static byte[] decompressBlock(
+      byte[] compressed, int compressedLen, int decompressedLen, String blobName, long blockOffset)
+      throws IOException {
+    byte[] decompressed = new byte[decompressedLen + 7];
+    int consumed;
+    try {
+      consumed = CompressingDirectory.decompress(compressed, 0, decompressedLen, decompressed, 0);
+    } catch (RuntimeException e) {
+      // LZ4 decodes length-prefixed sequences and will run off the end of the input when handed
+      // bytes that are not the block it was promised, so a wrong block can surface as a raw
+      // ArrayIndexOutOfBoundsException from inside the decompressor. Report it as what it is.
+      throw new CorruptIndexException(
+          "block failed to decompress ("
+              + e
+              + "); the bytes returned for this range are not the bytes that were requested",
+          "gcs:" + blobName + " @" + blockOffset,
+          e);
+    }
+    if (consumed != compressedLen) {
+      throw new CorruptIndexException(
+          "block decompression consumed "
+              + consumed
+              + " compressed bytes but the block occupies "
+              + compressedLen
+              + "; the bytes returned for this range are not the bytes that were requested",
+          "gcs:" + blobName + " @" + blockOffset);
+    }
+    return decompressed;
+  }
+
   private byte[] supply(String blobName, long pos, int compressedLen, int decompressedLen)
       throws IOException {
     byte[] compressed = new byte[compressedLen];
@@ -1710,9 +1805,7 @@ public class GCSDirectory extends SizeAwareDirectory {
     } finally {
       channelSemaphore.release();
     }
-    byte[] decompressed = new byte[decompressedLen + 7];
-    CompressingDirectory.decompress(compressed, 0, decompressedLen, decompressed, 0);
-    return decompressed;
+    return decompressBlock(compressed, compressedLen, decompressedLen, blobName, pos);
   }
 
   private static void fullyRead(ReadChannel ch, ByteBuffer buf, String blobName, long pos)
@@ -1769,8 +1862,8 @@ public class GCSDirectory extends SizeAwareDirectory {
       // Read and return the triggering block synchronously.
       byte[] compressed = new byte[compressedLen];
       fullyRead(ch, ByteBuffer.wrap(compressed), blobName, blockOffset);
-      byte[] decompressed = new byte[decompressedLen + 7];
-      CompressingDirectory.decompress(compressed, 0, decompressedLen, decompressed, 0);
+      byte[] decompressed =
+          decompressBlock(compressed, compressedLen, decompressedLen, blobName, blockOffset);
 
       // Hand off the open channel to a background task for remaining blocks.
       ioExec.submit(
@@ -1797,8 +1890,7 @@ public class GCSDirectory extends SizeAwareDirectory {
                     cache.recordWarmStartHit();
                   } else {
                     int dl = decompressedLenFor.applyAsInt(i);
-                    byte[] decomp = new byte[dl + 7];
-                    CompressingDirectory.decompress(comp, 0, dl, decomp, 0);
+                    byte[] decomp = decompressBlock(comp, cl, dl, blobName, bo);
                     BlockPreloader.populateBuf(
                         bo,
                         cl,

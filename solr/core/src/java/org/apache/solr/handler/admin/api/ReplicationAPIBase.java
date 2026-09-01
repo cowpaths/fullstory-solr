@@ -24,7 +24,6 @@ import java.lang.invoke.MethodHandles;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.index.IndexCommit;
 import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
@@ -123,7 +122,11 @@ public abstract class ReplicationAPIBase extends JerseyResource {
             try (final IndexInput in = rawDir.openInput(file, IOContext.READONCE)) {
               metaData.size = in.length();
               try {
-                long checksum = CodecUtil.retrieveChecksum(in);
+                // Not CodecUtil.retrieveChecksum: a GCS-backed file's local bytes are the offset
+                // file, which ends in the GCS trailer rather than a codec footer. Advertising no
+                // checksum for those would leave the follower comparing offset-file lengths, which
+                // cannot tell two different blobs apart.
+                long checksum = GCSDirectory.replicationChecksum(in);
                 metaData.checksum = checksum;
               } catch (Exception e) {
                 // TODO Should this trigger a larger error?
@@ -142,7 +145,7 @@ public abstract class ReplicationAPIBase extends JerseyResource {
           fileMetaData.size = in.length();
           if (infos.getId() != null) {
             try {
-              fileMetaData.checksum = CodecUtil.retrieveChecksum(in);
+              fileMetaData.checksum = GCSDirectory.replicationChecksum(in);
             } catch (Exception e) {
               // TODO Should this trigger a larger error?
               log.warn(
