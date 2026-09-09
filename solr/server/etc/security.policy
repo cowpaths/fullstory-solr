@@ -227,6 +227,28 @@ grant {
   // GCS attemptDirectPath and ADC
   permission java.io.FilePermission "${/}sys${/}class${/}dmi${/}id${/}product_name", "read";
   permission java.io.FilePermission "${user.home}${/}.config${/}gcloud${/}application_default_credentials.json", "read";
+  // Application Default Credentials mounted somewhere else entirely — a Kubernetes secret, say —
+  // named by -Dsolr.gcsDirectory.credentialsFile, with GOOGLE_APPLICATION_CREDENTIALS pointing at
+  // the same path since that is what google-auth actually reads. Follows the
+  // ${solr.jetty.keystore} precedent: the grant is on whatever the property names, so no
+  // deployment path is baked in here, and the entry is dropped harmlessly when it is unset.
+  //
+  // Without this, ADC reads the environment variable successfully and then throws
+  // AccessControlException opening the file it names, which google-auth reports as "Your default
+  // credentials were not found" — with no path and no mention of permissions, indistinguishable
+  // from an unset variable, and persisting even when the variable is provably in the JVM's
+  // environ. The grant has to live here rather than only in a hand-patched image, or every
+  // rebuild silently loses it and the cluster comes back up unable to authenticate.
+  permission java.io.FilePermission "${solr.gcsDirectory.credentialsFile}", "read,readlink";
+  // The service-account key file, for ServiceAccountGCSDirectoryFactory. Unlike the property
+  // above — which no code reads, and which exists only so that the path ADC picks up from
+  // GOOGLE_APPLICATION_CREDENTIALS has a system property to be named by, since a policy file can
+  // expand ${...} from system properties but can never see an environment variable — this one is
+  // read directly: ServiceAccountGCSDirectoryFactory.init() takes it and initStorage() opens it
+  // with Files.newInputStream. Without the grant that open throws AccessControlException and
+  // surfaces as the same pathless "default credentials were not found", so the production
+  // authentication path fails exactly the way the dev/test ADC one did.
+  permission java.io.FilePermission "${solr.gcsDirectory.serviceAccountKeyFile}", "read,readlink";
   // TODO: tighten by setting -Dorg.conscrypt.native.workdir=<dedicated-dir> and granting
   // execute only on that directory instead of all of /tmp/*.
   // Conscrypt (used by gRPC-ALTS for DirectPath) extracts a native .so to tmpdir with a random

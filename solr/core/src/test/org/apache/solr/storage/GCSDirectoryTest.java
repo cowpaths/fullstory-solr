@@ -843,6 +843,143 @@ public class GCSDirectoryTest extends SolrTestCaseJ4 {
     }
   }
 
+  /**
+   * The writer's own reference has to exist before anyone else can take one.
+   *
+   * <p>{@code sync()} used to <em>enqueue</em> {@code registerBatch} on the node-level drain queue
+   * and return. The commit that called {@code sync()} then completed and the new commit point
+   * became visible to followers immediately, while the leader's registration was still sitting
+   * behind every other task on that one queue. For the whole of that window the blob was live —
+   * named by a committed segment on the leader — and had zero registered references.
+   *
+   * <p>A follower that replicates that commit point inside the window takes the <em>first</em>
+   * reference, so when it later drops the file (its index directory is replaced on the next full
+   * copy and then removed) it is also the last reference, and {@code release} hands it the manifest
+   * to delete. It deletes the leader's live blob. The leader's registration then drains and
+   * re-creates the metadata entry, now describing a blob that no longer exists.
+   *
+   * <p>The only thing this test does differently from {@link
+   * #testMovedInFileIsRefCountedNotDestroyed} is not drain the leader's queue before the follower
+   * runs — i.e. it does not assume the leader won a race that nothing makes it win.
+   */
+  public void testLeaderBlobSurvivesFollowerCycleBeforeLeaderRegistrationDrains()
+      throws IOException {
+    int size = 3 * COMPRESSION_BLOCK_SIZE + 7;
+    byte[] data = randomBytes(size);
+    String name = "_2.cfs";
+
+    TestBlobStore store = new TestBlobStore();
+    Path leaderRoot = createTempDir();
+    Path followerRoot = createTempDir();
+    Path leaderIndex = leaderRoot.resolve("index");
+    Path followerIndex = followerRoot.resolve("index");
+    BlockingQueue<Runnable> leaderQueue = new LinkedBlockingQueue<>();
+    BlockingQueue<Runnable> followerQueue = new LinkedBlockingQueue<>();
+    try (BlockCache leaderCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, leaderRoot.resolve("cache.tmp"));
+        BlockCache followerCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, followerRoot.resolve("cache.tmp"));
+        GCSDirectory leader =
+            newDirectory(leaderIndex, leaderCache, false, store.coordinator(), leaderQueue);
+        GCSDirectory follower =
+            newDirectory(followerIndex, followerCache, false, store.coordinator(), followerQueue)) {
+      writeTo(leader, name, data);
+      leader.sync(List.of(name));
+
+      UUID blobUUID = blobUUIDOf(leaderIndex.resolve(name));
+      UUID segUUID = segUUIDOf(leaderIndex.resolve(name));
+
+      // Deliberately not drained, and it does not matter: sync() does not return until the
+      // leader's reference is recorded, so the state the commit point is published in already has
+      // it. Nothing about what follows depends on the leader winning a race.
+      assertEquals(
+          "the leader's reference has to exist by the time sync() returns",
+          1,
+          store.refCount(segUUID));
+
+      // A follower replicates that commit point and installs the file the way IndexFetcher does.
+      moveIn(leaderIndex, follower, followerIndex, name);
+      drain(followerQueue);
+
+      // ... and later drops it, as it does when a full copy replaces its index directory.
+      follower.deleteFile(name);
+      drain(followerQueue);
+
+      // Nothing is waiting on the leader's queue for the registration any more; drain it anyway,
+      // so a leftover deferred delete would still get its chance to do damage before we look.
+      drain(leaderQueue);
+
+      assertNotNull(
+          "blob deleted while a committed segment on the leader still names it",
+          storage.get(BlobId.of(BUCKET, blobUUID.toString())));
+      assertArrayEquals(data, readWithColdCache(leaderIndex, name, size));
+    }
+  }
+
+  /**
+   * The same invariant seen from the other side: a receiver's reference has to exist before the
+   * sender can be the last holder.
+   *
+   * <p>{@code discover()} used to enqueue its {@code registerBatch} too, so a file installed by
+   * replication was, for as long as that queue took to drain, held by a directory with no reference
+   * to its blob. If the sender dropped the segment inside that window — a merge retires it, or its
+   * index directory is removed — the sender's was the only registered reference, so releasing it
+   * deleted a blob the receiver had just installed and was about to read.
+   */
+  public void testFollowerBlobSurvivesLeaderDropBeforeFollowerRegistrationDrains()
+      throws IOException {
+    int size = 3 * COMPRESSION_BLOCK_SIZE + 7;
+    byte[] data = randomBytes(size);
+    String name = "_2.cfs";
+
+    TestBlobStore store = new TestBlobStore();
+    Path leaderRoot = createTempDir();
+    Path followerRoot = createTempDir();
+    Path leaderIndex = leaderRoot.resolve("index");
+    Path followerIndex = followerRoot.resolve("index");
+    BlockingQueue<Runnable> leaderQueue = new LinkedBlockingQueue<>();
+    BlockingQueue<Runnable> followerQueue = new LinkedBlockingQueue<>();
+    try (BlockCache leaderCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, leaderRoot.resolve("cache.tmp"));
+        BlockCache followerCache =
+            new BlockCache(8L * COMPRESSION_BLOCK_SIZE, followerRoot.resolve("cache.tmp"));
+        GCSDirectory leader =
+            newDirectory(leaderIndex, leaderCache, false, store.coordinator(), leaderQueue);
+        GCSDirectory follower =
+            newDirectory(followerIndex, followerCache, false, store.coordinator(), followerQueue)) {
+      writeTo(leader, name, data);
+      leader.sync(List.of(name));
+
+      UUID blobUUID = blobUUIDOf(leaderIndex.resolve(name));
+      UUID segUUID = segUUIDOf(leaderIndex.resolve(name));
+
+      moveIn(leaderIndex, follower, followerIndex, name);
+      // Deliberately not drained. The follower holds the file, so it has to already hold the
+      // reference — the leader is free to drop the segment at any moment.
+      assertEquals(
+          "the follower's reference has to exist by the time discover() returns",
+          2,
+          store.refCount(segUUID));
+
+      // The leader retires the segment and its release drains first.
+      leader.deleteFile(name);
+      drain(leaderQueue);
+
+      assertNotNull(
+          "blob deleted while the follower still names it",
+          storage.get(BlobId.of(BUCKET, blobUUID.toString())));
+      assertArrayEquals(data, readWithColdCache(followerIndex, name, size));
+
+      // And with the follower gone too, the last release does clean the blob up.
+      follower.deleteFile(name);
+      drain(followerQueue);
+      assertEquals(0, store.refCount(segUUID));
+      assertNull(
+          "blob leaked after the last holder released",
+          storage.get(BlobId.of(BUCKET, blobUUID.toString())));
+    }
+  }
+
   /** A blob that really is unknown reports that, rather than claiming a pending delete. */
   public void testUnknownBlobIsNotReportedAsPendingDelete() throws IOException {
     int size = 3 * COMPRESSION_BLOCK_SIZE + 7;

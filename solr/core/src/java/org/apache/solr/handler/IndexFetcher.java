@@ -1179,6 +1179,9 @@ public class IndexFetcher {
     // advertised raw length, so every such file would be re-downloaded on every poll.
     Directory rawIndexDir = GCSDirectory.rawDirectoryView(indexDir);
 
+    // Files installed into tmpIndexDir by hard link rather than by download; see below.
+    List<String> hardLinked = new ArrayList<>();
+
     for (Map<String, Object> file : filesToDownload) {
       String filename = (String) file.get(NAME);
       long size = (Long) file.get(SIZE);
@@ -1209,6 +1212,13 @@ public class IndexFetcher {
           // A hard link here should survive the eventual directory move, and should be more space
           // efficient as compared to a file copy. TODO: Maybe we could do a move safely here?
           Files.createLink(Path.of(tmpIndexDirPath, filename), localFile.toPath());
+          // The link puts the file in tmpIndexDir without going through its Directory API, so a
+          // GCS-backed file would land in what is about to become the live index directory with
+          // this directory holding no reference to its blob — and the old index directory, which
+          // does hold one, is removed right after the swap. This is the full-copy path, so
+          // moveIndexFiles() never runs and DirectoryFactory.move() will not announce these files
+          // for us the way it does on the partial-copy path. Collect them and do it below.
+          hardLinked.add(filename);
           bytesSkippedCopying += localFile.length();
         } else {
           dirFileFetcher =
@@ -1223,6 +1233,14 @@ public class IndexFetcher {
         if (log.isDebugEnabled()) {
           log.debug("Skipping download for {} because it already exists", file.get(NAME));
         }
+      }
+    }
+    if (!hardLinked.isEmpty()) {
+      Directory unwrappedTmpDir = FilterDirectory.unwrap(tmpIndexDir);
+      if (unwrappedTmpDir instanceof GCSDirectory) {
+        // Before the caller installs this directory, and so before the old one — which currently
+        // holds the only references to these blobs — is removed.
+        ((GCSDirectory) unwrappedTmpDir).discoverAll(hardLinked);
       }
     }
     log.info(

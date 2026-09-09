@@ -362,13 +362,23 @@ public class GCSDirectory extends SizeAwareDirectory {
   private final BlobLifecycleCoordinator blobCoordinator;
 
   /**
-   * Node-level queue of pending {@link BlobLifecycleCoordinator#registerBatch} and delete calls.
-   * Non-null only when {@code blobCoordinator != null}. {@code sync()} enqueues tasks here instead
-   * of calling {@code registerBatch} directly, so the {@code SolrIndexWriter} monitor is not held
-   * across a blocking GCS write. Drained by a single background thread in {@link
-   * GCSDirectoryFactory.NodeLevelGCSDirectoryState}, which outlives individual directory instances.
+   * Node-level queue of pending blob deletes. Non-null only when {@code blobCoordinator != null}.
+   * Drained by a single background thread in {@link
+   * GCSDirectoryFactory.NodeLevelGCSDirectoryState}, which outlives individual directory instances,
+   * so a delete deferred past the closing of this directory still runs.
+   *
+   * <p>Only deletes are deferred. Taking a reference is not: see {@link #registerPending()}.
    */
   private final BlockingQueue<Runnable> registerQueue;
+
+  /**
+   * Segment batches promoted into {@link #batched} whose registration the coordinator has not yet
+   * acknowledged. An entry is added before {@link BlobLifecycleCoordinator#registerBatch} is
+   * attempted and removed once it returns, so a batch that failed to register is retried by the
+   * next {@code sync()} rather than silently left without a reference. {@code registerBatch} is
+   * idempotent, so a retry costs nothing in the case where the batch did land after all.
+   */
+  private final Set<UUID> unregistered = ConcurrentHashMap.newKeySet();
 
   /**
    * A blob recorded against a segment file that has been written but not yet promoted into {@link
@@ -487,7 +497,12 @@ public class GCSDirectory extends SizeAwareDirectory {
         toClose.add(new GCSIndexInput("gcs:" + file, this, path, header, true));
       }
       if (!batched.isEmpty()) {
-        registerBatches(ioExec, blobCoordinator);
+        Map<UUID, Collection<UUID>> found = new HashMap<>(batched.size());
+        for (Map.Entry<UUID, BatchValue> e : batched.entrySet()) {
+          unregistered.add(e.getKey());
+          found.put(e.getKey(), e.getValue().blobUUIDs.keySet());
+        }
+        registerBatches(found);
         // `control` limits local resource consumption; this request may submit at most 2 concurrent
         // seg requests, and overall process at most MAX_READ_AHEAD concurrent `ensureLoaded()`
         // requests.
@@ -552,24 +567,45 @@ public class GCSDirectory extends SizeAwareDirectory {
 
   private static final int REGISTER_CONCURRENCY = 8;
 
-  private void registerBatches(ExecutorService ioExec, BlobLifecycleCoordinator blobCoordinator)
+  /**
+   * Registers each {@code segUUID -> blobUUIDs} batch with the coordinator, and does not return
+   * until every one of them has landed. Batches run up to {@link #REGISTER_CONCURRENCY} at a time
+   * on {@code ioExec}, so a commit that produced many segments still costs roughly one coordinator
+   * round trip rather than one per segment.
+   *
+   * <p>Each batch drops out of {@link #unregistered} as it succeeds, so a partial failure leaves
+   * behind exactly the batches that did not land.
+   */
+  private void registerBatches(Map<UUID, ? extends Collection<UUID>> toRegister)
       throws IOException {
+    if (toRegister.isEmpty()) {
+      return;
+    }
+    if (toRegister.size() == 1) {
+      // The common case by far: one commit, one new segment. Not worth a round trip through ioExec.
+      Map.Entry<UUID, ? extends Collection<UUID>> only = toRegister.entrySet().iterator().next();
+      blobCoordinator.registerBatch(only.getKey(), only.getValue());
+      unregistered.remove(only.getKey());
+      return;
+    }
     final Semaphore control = new Semaphore(REGISTER_CONCURRENCY); // limit our local concurrency
-    List<Future<?>> results = new ArrayList<>(batched.size());
-    for (Map.Entry<UUID, BatchValue> entry : batched.entrySet()) {
+    List<Future<?>> results = new ArrayList<>(toRegister.size());
+    for (Map.Entry<UUID, ? extends Collection<UUID>> entry : toRegister.entrySet()) {
       UUID segUUID = entry.getKey();
-      Set<UUID> blobUUIDs = entry.getValue().blobUUIDs.keySet();
+      Collection<UUID> blobUUIDs = entry.getValue();
       boolean mustRelease = true;
       try {
         if (!control.tryAcquire(5, TimeUnit.SECONDS)) {
           mustRelease = false; // no acquisition
           blobCoordinator.registerBatch(segUUID, blobUUIDs); // execute inline
+          unregistered.remove(segUUID);
         } else {
           results.add(
               ioExec.submit(
                   () -> {
                     try {
                       blobCoordinator.registerBatch(segUUID, blobUUIDs);
+                      unregistered.remove(segUUID);
                       return null;
                     } finally {
                       control.release();
@@ -618,6 +654,36 @@ public class GCSDirectory extends SizeAwareDirectory {
    * no reference on, free to be deleted out from under it by whichever node releases last.
    */
   public void discover(String file) throws IOException {
+    Map<UUID, Collection<UUID>> toRegister = new HashMap<>(1);
+    discoverLocal(file, toRegister);
+    registerBatches(toRegister);
+  }
+
+  /**
+   * {@link #discover(String)} for a whole set of files at once, so that installing an index costs
+   * one round of registration rather than one round trip per file. The coordinator keeps one object
+   * per segment, so the number of round trips is the same either way — but here they run {@link
+   * #REGISTER_CONCURRENCY}-wide instead of strictly one after another.
+   *
+   * <p>Registration still completes before this returns, so the files are only ever visible as
+   * installed once this directory holds a reference to every blob behind them.
+   */
+  public void discoverAll(Collection<String> files) throws IOException {
+    Map<UUID, Collection<UUID>> toRegister = new HashMap<>();
+    for (String file : files) {
+      discoverLocal(file, toRegister);
+    }
+    registerBatches(toRegister);
+  }
+
+  /**
+   * The local half of {@link #discover(String)}: records the file and promotes it into {@code
+   * batched}, accumulating the batch it belongs to into {@code toRegister} rather than registering
+   * it. Leaves {@code toRegister} untouched for a file that is not GCS-backed, and when there is no
+   * coordinator to register with.
+   */
+  private void discoverLocal(String file, Map<UUID, Collection<UUID>> toRegister)
+      throws IOException {
     if (!isGcsBacked(file)) {
       return;
     }
@@ -640,7 +706,10 @@ public class GCSDirectory extends SizeAwareDirectory {
       return;
     }
     promoteToBatched(segStruct, file, blobUUID);
-    enqueueRegisterBatch(segUUID, List.of(blobUUID));
+    unregistered.add(segUUID);
+    // Two files of one segment would share a batch. Only `.cfs` is GCS-backed so that does not
+    // happen today, but merging costs nothing and makes this independent of that.
+    toRegister.computeIfAbsent(segUUID, (k) -> new ArrayList<>(1)).add(blobUUID);
   }
 
   /**
@@ -655,33 +724,6 @@ public class GCSDirectory extends SizeAwareDirectory {
     ConcurrentHashMap<String, PendingFile> pending = segStruct.pendingFiles.get();
     if (pending != null) {
       pending.remove(file);
-    }
-  }
-
-  /**
-   * Hands a {@link BlobLifecycleCoordinator#registerBatch} call to the node-level drain thread, so
-   * callers are not blocked on a remote write (and, in {@code sync()}'s case, do not hold the
-   * {@code SolrIndexWriter} monitor across one).
-   */
-  private void enqueueRegisterBatch(UUID segUUID, List<UUID> blobs) throws IOException {
-    try {
-      registerQueue.put(
-          () -> {
-            try {
-              blobCoordinator.registerBatch(segUUID, blobs);
-            } catch (IOException e) {
-              if (log.isErrorEnabled()) {
-                log.error(
-                    "async registerBatch failed for segUUID {}; {} blobs may be orphaned",
-                    segUUID,
-                    blobs.size(),
-                    e);
-              }
-            }
-          });
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new IOException("interrupted while enqueuing registerBatch for " + segUUID, e);
     }
   }
 
@@ -935,30 +977,74 @@ public class GCSDirectory extends SizeAwareDirectory {
 
   @Override
   public void sync(Collection<String> names) throws IOException {
+    if (blobCoordinator == null) {
+      super.sync(names);
+      return;
+    }
     try {
       super.sync(names);
-    } finally {
-      if (blobCoordinator != null) {
-        for (SegmentStruct s : pendingWrites.values()) {
-          ConcurrentHashMap<String, PendingFile> addToManifest = s.pendingFiles.getAndSet(null);
-          if (addToManifest == null) continue;
-          // NOTE: we cannot do `addToManifest.keySet().retainAll(names)`, because at the point
-          // we have acquired `addToManifest`, we hold the only record of these blobs' existence
-          // (`s.pendingFiles.getAndSet(null)`). Therefore it's our responsibility to register
-          // all of them with `batched` and `blobCoordinator`.
-          if (!addToManifest.isEmpty()) {
-            Map<UUID, String> blobUUIDs =
-                batched.computeIfAbsent(s.segUUID, (k) -> new BatchValue(s.segName)).blobUUIDs;
-            List<UUID> blobs = new ArrayList<>(addToManifest.size());
-            for (Map.Entry<String, PendingFile> e : addToManifest.entrySet()) {
-              blobUUIDs.put(e.getValue().blobUUID, e.getKey());
-              blobs.add(e.getValue().blobUUID);
-            }
-            enqueueRegisterBatch(s.segUUID, List.copyOf(blobs));
-          }
+    } catch (Throwable t) {
+      // The blobs are in GCS and the offset files are on disk whether or not the fsync succeeded,
+      // so still take our references — but do not let a failure doing so hide why sync failed.
+      try {
+        registerPending();
+      } catch (Throwable suppressed) {
+        t.addSuppressed(suppressed);
+      }
+      throw t;
+    }
+    registerPending();
+  }
+
+  /**
+   * Takes this directory's reference on every blob written since the last {@code sync()}, and does
+   * not return until the coordinator has recorded it.
+   *
+   * <p>This is deliberately synchronous. The files being registered here are the ones the commit
+   * that called {@code sync()} is about to publish, and a published commit point is immediately
+   * replicable: a follower that copies one of these files takes a reference of its own, and if ours
+   * is not already in place that follower's is the <em>first</em>. When the follower later drops
+   * the file — its index directory is replaced by the next full copy and then removed — its
+   * reference is then also the last, so the coordinator hands it the manifest and it deletes a blob
+   * a committed segment on this node still names. Within a node a FIFO queue would order our
+   * registration ahead of that release; across nodes nothing does. So there is no interval in which
+   * a live blob may hold zero references, and therefore no interval over which registration may be
+   * deferred.
+   */
+  private void registerPending() throws IOException {
+    for (SegmentStruct s : pendingWrites.values()) {
+      ConcurrentHashMap<String, PendingFile> addToManifest = s.pendingFiles.getAndSet(null);
+      if (addToManifest == null) continue;
+      // NOTE: we cannot do `addToManifest.keySet().retainAll(names)`, because at the point
+      // we have acquired `addToManifest`, we hold the only record of these blobs' existence
+      // (`s.pendingFiles.getAndSet(null)`). Therefore it's our responsibility to register
+      // all of them with `batched` and `blobCoordinator`.
+      if (!addToManifest.isEmpty()) {
+        Map<UUID, String> blobUUIDs =
+            batched.computeIfAbsent(s.segUUID, (k) -> new BatchValue(s.segName)).blobUUIDs;
+        for (Map.Entry<String, PendingFile> e : addToManifest.entrySet()) {
+          blobUUIDs.put(e.getValue().blobUUID, e.getKey());
         }
+        unregistered.add(s.segUUID);
       }
     }
+    if (unregistered.isEmpty()) {
+      return;
+    }
+    // Registering the batch as it now stands, rather than just the files this call promoted, is
+    // what lets a batch left behind by a failed registration be retried here.
+    Map<UUID, Collection<UUID>> toRegister = new HashMap<>();
+    for (UUID segUUID : unregistered) {
+      BatchValue batch = batched.get(segUUID);
+      if (batch == null) {
+        // Every file of the batch was deleted before we got here, so there is nothing left to hold
+        // a reference on.
+        unregistered.remove(segUUID);
+      } else {
+        toRegister.put(segUUID, List.copyOf(batch.blobUUIDs.keySet()));
+      }
+    }
+    registerBatches(toRegister);
   }
 
   @Override
