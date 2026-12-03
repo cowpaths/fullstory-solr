@@ -88,21 +88,27 @@ public class PlacementRequestImpl implements PlacementRequest {
     final Set<Node> nodes;
     // If no nodes specified, use all live nodes. If nodes are specified, use specified list.
     if (assignRequest.nodes != null) {
-      nodes = SimpleClusterAbstractionsImpl.NodeImpl.getNodes(assignRequest.nodes);
-
-      for (Node n : nodes) {
-        if (!cluster.getLiveDataNodes().contains(n)) {
-          throw new Assign.AssignmentException(
-              "Bad assign request: specified node is a non-data hosting node ("
-                  + n.getName()
-                  + ") for collection "
-                  + solrCollection.getName());
+      // LOCAL PATCH: silently drop non-data nodes from an explicitly supplied candidate list
+      // instead of failing the whole request.
+      // ReplaceNodeCmd (REPLACENODE, used by the Solr Operator to vacate a pod on scale-down)
+      // passes *every* live node as a candidate, so in a cluster that has any data:off node the
+      // request could never succeed. Same bug as upstream solr 10.0; this is the 9.7 variant of
+      // the patch (see nginthfs/fs-solr-k8s-demo build/src for the 10.0 variant).
+      Set<Node> requestedNodes =
+          SimpleClusterAbstractionsImpl.NodeImpl.getNodes(assignRequest.nodes);
+      Set<Node> liveDataNodes = cluster.getLiveDataNodes();
+      Set<Node> dataNodes = new HashSet<>();
+      for (Node n : requestedNodes) {
+        if (liveDataNodes.contains(n)) {
+          dataNodes.add(n);
         }
       }
-      if (nodes.isEmpty()) {
+      if (dataNodes.isEmpty()) {
         throw new Assign.AssignmentException(
-            "Bad assign request: empty list of nodes for collection " + solrCollection.getName());
+            "Bad assign request: empty list of data nodes for collection "
+                + solrCollection.getName());
       }
+      nodes = dataNodes;
     } else {
       nodes = cluster.getLiveDataNodes();
       if (nodes.isEmpty()) {
