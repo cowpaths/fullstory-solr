@@ -43,6 +43,7 @@ import org.apache.solr.common.params.SolrParams;
 import org.apache.solr.common.util.EnvUtils;
 import org.apache.solr.common.util.ExecutorUtil;
 import org.apache.solr.common.util.NamedList;
+import org.apache.solr.common.util.SimpleOrderedMap;
 import org.apache.solr.core.CoreContainer;
 import org.apache.solr.core.StandardDirectoryFactory;
 import org.slf4j.Logger;
@@ -263,15 +264,28 @@ public class GCSDirectoryFactory extends StandardDirectoryFactory {
      * GcsBlobLifecycleCoordinator}.
      */
     GCSDirectory.BlobLifecycleCoordinator createBlobCoordinator(Path localPath) throws IOException {
+      UUID refId = refIdFor(localPath);
+      if (useZkCoordinator()) {
+        return new ZkBlobLifecycleCoordinator(zkClient, refId);
+      }
+      return new GcsBlobLifecycleCoordinator(storage, metadataBucket, refId, useMultipartUpload);
+    }
+
+    /**
+     * refIdFor returns the deterministic refId identifying this replica's instance of {@code
+     * localPath}; see {@link #createBlobCoordinator(Path)} for how it is derived.
+     */
+    UUID refIdFor(Path localPath) throws IOException {
       UUID refId = BlockCache.refIdFromCoreProperties(coreRootDirectory, localPath, false);
       if (refId == null) {
         refId = BlockCache.rawMd5UUID(localPath.toAbsolutePath().normalize().toString());
       }
-      if (EnvUtils.getPropertyAsBool("solr.gcsDirectory.useZkCoordinator", false)
-          && zkClient != null) {
-        return new ZkBlobLifecycleCoordinator(zkClient, refId);
-      }
-      return new GcsBlobLifecycleCoordinator(storage, metadataBucket, refId, useMultipartUpload);
+      return refId;
+    }
+
+    private boolean useZkCoordinator() {
+      return EnvUtils.getPropertyAsBool("solr.gcsDirectory.useZkCoordinator", false)
+          && zkClient != null;
     }
 
     @Override
@@ -411,6 +425,29 @@ public class GCSDirectoryFactory extends StandardDirectoryFactory {
         bufferPool,
         nodeLevelState.createBlobCoordinator(localPath),
         nodeLevelState.registerQueue);
+  }
+
+  /**
+   * getGCSInfo returns a description of where the index at {@code indexPath} is stored in GCS,
+   * suitable for display in the admin UI: the data bucket, the metadata location used by the blob
+   * lifecycle coordinator, and the replica's refId. The refId is null if it cannot be computed.
+   * Must be called after {@link #init(NamedList)}.
+   */
+  public SimpleOrderedMap<Object> getGCSInfo(String indexPath) {
+    SimpleOrderedMap<Object> info = new SimpleOrderedMap<>();
+    info.add("bucket", "gs://" + BUCKET);
+    if (nodeLevelState.useZkCoordinator()) {
+      info.add("coordinator", "zk:" + ZkBlobLifecycleCoordinator.BASE_PATH);
+    } else {
+      info.add("coordinator", "gs://" + nodeLevelState.metadataBucket);
+    }
+    try {
+      info.add("refId", String.valueOf(nodeLevelState.refIdFor(Path.of(indexPath))));
+    } catch (IOException e) {
+      log.warn("Problem computing GCS refId for {}", indexPath, e);
+      info.add("refId", null);
+    }
+    return info;
   }
 
   @Override

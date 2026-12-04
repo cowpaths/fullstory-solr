@@ -83,6 +83,15 @@ limitations under the License.
           <dt>Impl:</dt>
             <dd class="value">{{ core.directory.dirimpl }}</dd>
 
+          <dt ng-show="core.directory.gcs">GCS Bucket:</dt>
+            <dd class="value" ng-show="core.directory.gcs">{{ core.directory.gcs.bucket }}</dd>
+
+          <dt ng-show="core.directory.gcs"><abbr title="Blob lifecycle coordinator metadata location">GCS Meta</abbr>:</dt>
+            <dd class="value" ng-show="core.directory.gcs">{{ core.directory.gcs.coordinator }}</dd>
+
+          <dt ng-show="core.directory.gcs"><abbr title="Replica refId used for blob refcounting">GCS RefId</abbr>:</dt>
+            <dd class="value" ng-show="core.directory.gcs">{{ core.directory.gcs.refId }}</dd>
+
         </dl>
 
       </div>

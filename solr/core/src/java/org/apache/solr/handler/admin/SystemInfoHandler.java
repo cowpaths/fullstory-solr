@@ -53,6 +53,7 @@ import org.apache.solr.security.AuthorizationContext;
 import org.apache.solr.security.AuthorizationPlugin;
 import org.apache.solr.security.PKIAuthenticationPlugin;
 import org.apache.solr.security.RuleBasedAuthorizationPluginBase;
+import org.apache.solr.storage.GCSDirectoryFactory;
 import org.apache.solr.util.RTimer;
 import org.apache.solr.util.stats.MetricUtils;
 import org.slf4j.Logger;
@@ -207,6 +208,10 @@ public class SystemInfoHandler extends RequestHandlerBase {
     } catch (IOException e) {
       log.warn("Problem getting the normalized index directory path", e);
       dirs.add("index", "N/A");
+    }
+    if (core.getDirectoryFactory() instanceof GCSDirectoryFactory) {
+      GCSDirectoryFactory gcs = (GCSDirectoryFactory) core.getDirectoryFactory();
+      dirs.add("gcs", gcs.getGCSInfo(core.getIndexDir()));
     }
     info.add("directory", dirs);
     return info;
