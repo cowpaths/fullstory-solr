@@ -2661,10 +2661,12 @@ public class SolrIndexSearcher extends IndexSearcher implements Closeable, SolrI
     params.add("warming", "true");
     for (int i = 0; i < cacheListWithNull.length; i++) {
       if (cacheListWithNull[i] == null || old.cacheListWithNull[i] == null) {
-        if (cacheListWithNull[i] != null ) { //then this cache is enabled now, run initialize
+        if (cacheListWithNull[i] != null) {
+          // then this is a new cache just enabled, run initialSearcher
           cacheListWithNull[i].initialSearcher(this);
         }
-        continue; //no auto-warming, since this cache is just enabled/disabled since last searcher
+        continue; // no auto-warming since this cache is just enabled/disabled since last searcher,
+        // there's nothing to copy from/to
       }
       if (log.isDebugEnabled()) {
         log.debug("autowarming [{}] from [{}]\n\t{}", this, old, old.cacheListWithNull[i]);
