@@ -152,10 +152,11 @@ public interface SolrCache<K, V> extends SolrInfoBean {
   public State getState();
 
   /**
-   * A hook for caches that would like to perform some initialization for the first registered
-   * searcher. This method is analogous to {@link #warm(SolrIndexSearcher, SolrCache)}. The default
-   * implementation is a no-op. Implementers should not retain object references to the specified
-   * searcher.
+   * A hook for caches that would like to perform some initialization when there is no prior cache
+   * instance to warm from — i.e., for the first registered searcher, or when a cache is dynamically
+   * enabled on a subsequent searcher. This method is analogous to {@link #warm(SolrIndexSearcher,
+   * SolrCache)}. The default implementation is a no-op. Implementers should not retain object
+   * references to the specified searcher.
    */
   default void initialSearcher(SolrIndexSearcher initialSearcher) {
     // no-op
@@ -170,7 +171,12 @@ public interface SolrCache<K, V> extends SolrInfoBean {
   // Q: an alternative to passing the searcher here would be to pass it in
   // init and have the cache implementation save it.
 
-  /** Frees any non-memory resources */
+  /**
+   * Frees any non-memory resources. Any global state (i.e., state that outlives this cache
+   * instance) set up by this cache, e.g. in {@link #initialSearcher(SolrIndexSearcher)} or {@link
+   * #warm(SolrIndexSearcher, SolrCache)}, must be cleaned up here. Implementations should not rely
+   * on a subsequent cache instance to do so, since the cache may be dynamically disabled.
+   */
   @Override
   default void close() throws IOException {
     SolrInfoBean.super.close();
