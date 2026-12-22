@@ -642,6 +642,11 @@ public class SolrIndexSearcher extends IndexSearcher implements Closeable, SolrI
     }
 
     for (SolrCache<?, ?> cache : cacheList) {
+      // Remove from the core info registry the caches from this closing searcher.
+      // In most cases, this will just be a no-op as the new searcher would have already registered under the
+      // same cache name but with new cache instances. However, this is necessary to ensure cache absent from
+      // the new searcher (via dynamic disable) does not remain stale in the info registry
+      core.getInfoRegistry().remove(cache.name(), cache);
       try {
         cache.close();
       } catch (Exception e) {
