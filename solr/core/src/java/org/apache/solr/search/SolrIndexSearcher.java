@@ -642,6 +642,12 @@ public class SolrIndexSearcher extends IndexSearcher implements Closeable, SolrI
     }
 
     for (SolrCache<?, ?> cache : cacheList) {
+      // Remove from the core info registry the caches from this closing searcher.
+      // In most cases, this will just be a no-op as the new searcher would have already registered
+      // under the same cache name but with new cache instances. However, this is necessary to
+      // ensure cache absent from the new searcher (via dynamic disable) does not remain stale in
+      // the info registry
+      core.getInfoRegistry().remove(cache.name(), cache);
       try {
         cache.close();
       } catch (Exception e) {
@@ -2661,7 +2667,19 @@ public class SolrIndexSearcher extends IndexSearcher implements Closeable, SolrI
     params.add("warming", "true");
     for (int i = 0; i < cacheListWithNull.length; i++) {
       if (cacheListWithNull[i] == null || old.cacheListWithNull[i] == null) {
-        continue;
+        if (cacheListWithNull[i] != null) {
+          // then this is a new cache just enabled, run initialSearcher
+          try {
+            cacheListWithNull[i].initialSearcher(this);
+          } catch (Throwable e) {
+            log.error("Exception registering searcher with cache {}", cacheListWithNull[i], e);
+            if (e instanceof Error) {
+              throw e;
+            }
+          }
+        }
+        continue; // no auto-warming since this cache is just enabled/disabled since last searcher,
+        // there's nothing to copy from/to
       }
       if (log.isDebugEnabled()) {
         log.debug("autowarming [{}] from [{}]\n\t{}", this, old, old.cacheListWithNull[i]);
