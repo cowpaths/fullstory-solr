@@ -2663,7 +2663,14 @@ public class SolrIndexSearcher extends IndexSearcher implements Closeable, SolrI
       if (cacheListWithNull[i] == null || old.cacheListWithNull[i] == null) {
         if (cacheListWithNull[i] != null) {
           // then this is a new cache just enabled, run initialSearcher
-          cacheListWithNull[i].initialSearcher(this);
+          try {
+            cacheListWithNull[i].initialSearcher(this);
+          } catch (Throwable e) {
+            log.error("Exception registering searcher with cache {}", cacheListWithNull[i], e);
+            if (e instanceof Error) {
+              throw e;
+            }
+          }
         }
         continue; // no auto-warming since this cache is just enabled/disabled since last searcher,
         // there's nothing to copy from/to
